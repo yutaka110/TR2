@@ -83,6 +83,26 @@ namespace net {
         void SetObserver(Observer observer){observer_=std::move(observer);}
 
         void SetStats(NetworkStats* stats);
+        // Opt-in comparison contract. Configure only while stopped/empty.
+        // Clock injection is for deterministic C++ boundary tests; runtime uses steady_clock.
+        struct CommonEvent {
+            const char* event="packet"; const char* outcome="pending";
+            uint32_t streamId=0,frameId=0,sequence=0,flags=0; uint16_t chunkIndex=0,chunkCount=0;
+            bool fec=false,captureKnown=false; size_t packetBytes=0;
+            uint64_t recvReturnUs=0,applyBeginUs=0,eventUs=0,deadlineUs=0,publishCheckUs=0;
+            size_t frames=0,reservedBytes=0,peakReservedBytes=0,payloadBytes=0,payloadCapacity=0,metadataBytes=0;
+            size_t auCapacity=0,tombstones=0;
+        };
+        using CommonObserver=std::function<void(const CommonEvent&)>;
+        void SetComparisonCommon(bool enabled,CommonObserver observer={},std::function<uint64_t()> clock={});
+        // Configure before reception. Zero preserves the interactive-video policy.
+        void SetH264CaptureRecoveryWindowUs(uint64_t windowUs) { std::lock_guard<std::mutex> lock(mutex_); h264CaptureRecoveryWindowUs_=windowUs; }
+        // Optional reference-only IDR experiment. Zero keeps the common window;
+        // it does not change recognition/control freshness or enable late replay.
+        void SetH264IdrReferenceWindowUs(uint64_t windowUs) { std::lock_guard<std::mutex> lock(mutex_); h264IdrReferenceWindowUs_=windowUs; }
+        void SetH264IdrPassiveCompletion(bool enabled) { std::lock_guard<std::mutex> lock(mutex_); h264IdrPassiveCompletion_=enabled; }
+        void SetH264DeltaPassiveCompletion(bool enabled) { std::lock_guard<std::mutex> lock(mutex_); h264DeltaPassiveCompletion_=enabled; }
+        void SetH264RequireCaptureForMissingAck(bool enabled) { std::lock_guard<std::mutex> lock(mutex_); h264RequireCaptureForMissingAck_=enabled; }
 
         // 旧PacketHeader / RNVP v1 Header の両方を受け取る
         std::optional<CompletedFrame> PushPacket(
@@ -119,10 +139,18 @@ namespace net {
             uint64_t minRecoverySlackUs,
             FrameAckInfo& outAckInfo
         );
+        // Common pre-dispatch gate for deadline NACK and LastChunk missing ACK.
+        // Complete ACKs and the legacy non-research policy remain unaffected.
+        bool ApproveMissingAck(FrameAckInfo& info,uint64_t nowUs,uint64_t minSlackUs);
 
         void Clear();
 
     private:
+        uint64_t h264CaptureRecoveryWindowUs_=0;
+        uint64_t h264IdrReferenceWindowUs_=0;
+        bool h264IdrPassiveCompletion_=false;
+        bool h264DeltaPassiveCompletion_=false;
+        bool h264RequireCaptureForMissingAck_=false;
         struct ParsedDataPacket {
             bool isRnvp = false;
             bool isFec = false;
@@ -158,6 +186,7 @@ namespace net {
         };
 
         struct PendingFrame {
+            size_t reservation=0;
             uint32_t frameId = 0;
             uint32_t streamId = 0;
 
@@ -181,6 +210,10 @@ namespace net {
             uint32_t fecGraceSuppressionCount = 0;
             uint32_t likelyArrivalSuppressionCount = 0;
             bool nackSent = false;
+            bool passiveWaitLogged = false;
+            bool deltaPassive = false; // Sticky until completion/retirement; never restarts Missing ACKs.
+            bool captureRequestHeldLogged = false;
+            bool captureTimeKnown = false;
             uint32_t lastNackMissingChunks = 0;
             uint32_t nackRequestedChunks = 0;
             uint32_t postNackReceivedChunks = 0;
@@ -266,6 +299,10 @@ namespace net {
         ) const;
 
         FrameAckInfo BuildAckInfoFromPendingFrame(const PendingFrame& frame) const;
+        void UpdateCaptureDeadline(PendingFrame& frame) const; // mutex held
+        bool DeltaPassiveEligible(const PendingFrame& frame) const;
+        void EnterDeltaPassive(PendingFrame& frame,const char* reason,uint64_t nowUs);
+        bool DeltaRequestsStopped(PendingFrame& frame,uint64_t nowUs,uint64_t minSlackUs);
         void EmitFrameRecoveryOutcome(
             const PendingFrame& frame,
             const char* eventName,
@@ -338,6 +375,17 @@ namespace net {
         void TrackRnvpSequence(const ParsedDataPacket& packet);
 
     private:
+        uint64_t CommonNow() const;
+        void CommonSnapshot(CommonEvent& event) const;
+        void CommonRemember(uint64_t key,uint64_t now);
+        void CommonRelease(const PendingFrame& frame,const char* reason,uint64_t now);
+        bool CommonExpired(PendingFrame& frame,uint64_t now);
+        bool comparisonCommon_=false;
+        CommonObserver commonObserver_;
+        std::function<uint64_t()> commonClock_;
+        size_t commonReserved_=0,commonPeak_=0;
+        uint64_t commonBlockedUntil_=0;
+        std::unordered_map<uint64_t,uint64_t> commonTombstones_;
         std::mutex mutex_;
         std::unordered_map<uint64_t, PendingFrame> pendingFrames_;
         std::deque<uint64_t> recentlyCompletedFrames_;

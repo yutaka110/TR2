@@ -1,3 +1,4 @@
+#include "DiagnosticJournal.h"
 #include "NetworkStats.h"
 
 #include <algorithm>
@@ -43,8 +44,8 @@ namespace {
         return escaped;
     }
 
-    std::ofstream& FrameRecoveryTraceFile() {
-        static std::ofstream file;
+    net::DiagnosticFile& FrameRecoveryTraceFile() {
+        static net::DiagnosticFile file;
         static bool initialized = false;
         if (initialized) {
             return file;
@@ -55,7 +56,7 @@ namespace {
             "frame_recovery_trace_" + MakeTimestamp() + ".csv";
         for (const char* directory : {"logs", "network_logs"}) {
             std::error_code ec;
-            std::filesystem::create_directories(directory, ec);
+            if(!net::DiagnosticsDeferred())std::filesystem::create_directories(directory, ec);
             const std::filesystem::path path =
                 std::filesystem::path(directory) / fileName;
             file.open(path, std::ios::out | std::ios::trunc);
@@ -160,7 +161,9 @@ namespace {
         uint64_t firstReceiveTimeUs,
         double ageMs
     ) {
-        std::ofstream& file = FrameRecoveryTraceFile();
+        static std::mutex journalMutex;
+        std::lock_guard journalLock(journalMutex);
+        net::DiagnosticFile& file = FrameRecoveryTraceFile();
         if (!file) {
             return;
         }

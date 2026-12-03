@@ -1,6 +1,7 @@
 #include "PacketPacer.h"
 
 #include "PacketProtocol.h"
+#include <Windows.h>
 
 #include <algorithm>
 #include <chrono>
@@ -117,11 +118,16 @@ namespace {
     }
 
     void PacketPacer::Start(SendCallback callback) {
+        StartWithResult([callback=std::move(callback)](std::vector<uint8_t>&& data,const char* context){callback(std::move(data),context);return true;});
+    }
+
+    void PacketPacer::StartWithResult(SendResultCallback callback) {
         Stop();
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
             sendCallback_ = std::move(callback);
+            stopEvent_=CreateEventW(nullptr,TRUE,FALSE,nullptr);
             running_ = true;
             nextSendTimeUs_ = NowMicroseconds();
             lastCreditUpdateUs_ = nextSendTimeUs_;
@@ -149,8 +155,8 @@ namespace {
             }
 
             running_ = false;
-            highPriorityQueue_.clear();
-            normalQueue_.clear();
+            if(stopEvent_)SetEvent(static_cast<HANDLE>(stopEvent_));
+            CancelQueuesLocked("drop_shutdown");
         }
 
         cv_.notify_all();
@@ -158,6 +164,7 @@ namespace {
         if (workerThread_.joinable()) {
             workerThread_.join();
         }
+        if(stopEvent_){CloseHandle(static_cast<HANDLE>(stopEvent_));stopEvent_=nullptr;}
     }
 
     void PacketPacer::SetEnabled(bool enabled) {
@@ -167,8 +174,7 @@ namespace {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.enabled = enabled;
             if (!enabled) {
-                highPriorityQueue_.clear();
-                normalQueue_.clear();
+                CancelQueuesLocked("drop_disabled");
                 stats_.queuedPackets = 0;
                 stats_.highPriorityQueuedPackets = 0;
                 stats_.normalQueuedPackets = 0;
@@ -199,6 +205,15 @@ namespace {
         return targetBitrateBps_.load(std::memory_order_relaxed);
     }
 
+    void PacketPacer::SetPacketSpacingRateBps(uint32_t rateBps) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        packetSpacingRateBps_=rateBps;
+        if(!rateBps)nextSendTimeUs_=NowMicroseconds();
+        else if(lastSentCompletedUs_)nextSendTimeUs_=(std::max)(nextSendTimeUs_,lastSentCompletedUs_+(lastSentIpBytes_*8000000ull+rateBps-1)/rateBps);
+        EmitLocked("rate_change",nullptr,NowMicroseconds(),nextSendTimeUs_);
+        cv_.notify_all();
+    }
+
     bool PacketPacer::EnqueuePacket(
         std::vector<uint8_t>&& packet,
         const char* context,
@@ -222,10 +237,12 @@ namespace {
         queued.data = std::move(packet);
         queued.context = context != nullptr ? context : "PacketPacer";
         queued.enqueueTimeUs = NowMicroseconds();
+        queued.enqueueOrder=++enqueueOrder_;
         queued.deadlineUs = deadlineUs;
         queued.priority = priority;
         FillRnvpDataSequence(queued);
 
+        OutcomeLocked("enqueue",queued);
         InsertQueuedPacketLocked(std::move(queued), priority);
 
         stats_.enabled = enabled_.load(std::memory_order_relaxed);
@@ -266,9 +283,9 @@ namespace {
     void PacketPacer::ResetStats() {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        highPriorityQueue_.clear();
-        normalQueue_.clear();
+        CancelQueuesLocked("drop_reset");
         nextSendTimeUs_ = NowMicroseconds();
+        lastSentCompletedUs_=lastSentIpBytes_=0;
         lastCreditUpdateUs_ = nextSendTimeUs_;
         pacingCreditBytes_ =
             static_cast<double>(
@@ -277,16 +294,54 @@ namespace {
         repairCreditBytes_ =
             RepairBurstCreditBytes(GetRepairTargetBitrateBpsLocked());
 
-        stats_ = PacketPacerStats{};
+        const bool timerAvailable=stats_.highResolutionTimerAvailable;
+        stats_ = PacketPacerStats{};stats_.highResolutionTimerAvailable=timerAvailable;
         stats_.enabled = enabled_.load(std::memory_order_relaxed);
         stats_.targetBitrateBps =
             targetBitrateBps_.load(std::memory_order_relaxed);
         stats_.repairTargetBitrateBps = GetRepairTargetBitrateBpsLocked();
     }
 
+    void PacketPacer::OutcomeLocked(const char* kind,const QueuedPacket& packet){
+        if(!outcomeObserver_)return;
+        RnvpHeaderV1 h{};DecodeRnvpHeaderV1(packet.data.data(),packet.data.size(),h);
+        outcomeObserver_({kind,NowMicroseconds(),0,packet.deadlineUs,packet.enqueueTimeUs,
+            h.frameId,h.sequence,packet.data.size()+28,QueueSizeLocked(),packetSpacingRateBps_,
+            h.streamId,h.chunkIndex,h.packetType,packet.enqueueOrder});
+    }
+    void PacketPacer::CancelQueuesLocked(const char* reason){
+        for(const auto& p:highPriorityQueue_)OutcomeLocked(reason,p);
+        for(const auto& p:normalQueue_)OutcomeLocked(reason,p);
+        highPriorityQueue_.clear();normalQueue_.clear();
+    }
+    void PacketPacer::EmitLocked(const char* kind,const QueuedPacket* packet,uint64_t start,uint64_t due){
+        if(!observer_)return;
+        RnvpHeaderV1 h{};if(packet)DecodeRnvpHeaderV1(packet->data.data(),packet->data.size(),h);
+        observer_({kind,NowMicroseconds(),start,due,packet?packet->enqueueTimeUs:0,h.frameId,h.sequence,packet?packet->data.size()+28:0,QueueSizeLocked(),packetSpacingRateBps_});
+    }
+
+    void PacketPacer::WaitLocked(std::unique_lock<std::mutex>& lock,uint64_t due,void* timer){
+        const auto start=NowMicroseconds();if(start>=due)return;
+        if(timer&&stopEvent_){
+            LARGE_INTEGER relative{};relative.QuadPart=-static_cast<LONGLONG>((due-start)*10);
+            if(SetWaitableTimerEx(static_cast<HANDLE>(timer),&relative,0,nullptr,nullptr,nullptr,0)){
+                HANDLE handles[]={static_cast<HANDLE>(stopEvent_),static_cast<HANDLE>(timer)};
+                lock.unlock();const auto result=WaitForMultipleObjects(2,handles,FALSE,INFINITE);lock.lock();
+                if(result!=WAIT_OBJECT_0&&result!=WAIT_OBJECT_0+1)++stats_.waitFailures;
+                EmitLocked("precise_wait",nullptr,start,due);return;
+            }
+            ++stats_.waitFailures;
+        }
+        cv_.wait_for(lock,std::chrono::microseconds(due-start));
+        EmitLocked("fallback_wait",nullptr,start,due);
+    }
+
     void PacketPacer::SendLoop() {
+        struct Timer {HANDLE value=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE);~Timer(){if(value)CloseHandle(value);}} timer;
+        {std::lock_guard lock(mutex_);stats_.highResolutionTimerAvailable=timer.value&&stopEvent_;}
         while (true) {
             QueuedPacket packet{};
+            bool reservedRepair=false;
 
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -308,6 +363,13 @@ namespace {
                     RefillPacingCreditLocked(nowUs);
                     DropExpiredFrontPacketsLocked(nowUs);
 
+                    if(packetSpacingRateBps_&&nowUs<nextSendTimeUs_){
+                        WaitLocked(lock,nextSendTimeUs_,timer.value);
+                        // Enqueues/spurious wakes cannot bypass spacing. Recheck
+                        // deadlines, cancellation and priority on the next loop.
+                        break;
+                    }
+
                     bool useHighPriority = false;
                     if (!SelectNextPacketLocked(useHighPriority)) {
                         break;
@@ -321,6 +383,7 @@ namespace {
                     const size_t packetBytes = candidate.data.size();
                     if (dropCallback_ &&
                         dropCallback_(candidate.data, candidate.context.c_str())) {
+                        OutcomeLocked("drop_cancelled",candidate);
                         if (useHighPriority) {
                             highPriorityQueue_.pop_front();
                         }
@@ -348,6 +411,7 @@ namespace {
                                 candidate.deadlineUs - (std::min)(
                                     candidate.deadlineUs,
                                     nowUs)) {
+                            OutcomeLocked("drop_credit_deadline",candidate);
                             const uint64_t enqueueTimeUs =
                                 candidate.enqueueTimeUs;
                             if (useHighPriority) {
@@ -377,10 +441,8 @@ namespace {
                                     stats_.currentQueueDelayMs);
                             continue;
                         }
-                        cv_.wait_for(
-                            lock,
-                            std::chrono::microseconds(waitUs)
-                        );
+                        if(packetSpacingRateBps_)WaitLocked(lock,nowUs+waitUs,timer.value);
+                        else cv_.wait_for(lock,std::chrono::microseconds(waitUs));
                         break;
                     }
 
@@ -393,12 +455,15 @@ namespace {
                     if (useHighPriority &&
                         repairCreditBytes_ >= static_cast<double>(packetBytes)) {
                         repairCreditBytes_ -= static_cast<double>(packetBytes);
+                        reservedRepair=true;
                     }
                     else {
                         pacingCreditBytes_ -= static_cast<double>(packetBytes);
                         repairBorrowedFromVideo = useHighPriority;
                     }
 
+                    OutcomeLocked("dispatch",candidate);
+                    EmitLocked("dispatch",&candidate,nowUs,candidate.deadlineUs);
                     packet = std::move(candidate);
                     if (useHighPriority) {
                         highPriorityQueue_.pop_front();
@@ -465,14 +530,24 @@ namespace {
             }
 
             const size_t packetBytes = packet.data.size();
-            if (sendCallback_) {
-                sendCallback_(std::move(packet.data), packet.context.c_str());
-            }
+            const bool accepted=sendCallback_&&sendCallback_(std::move(packet.data),packet.context.c_str());
 
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                stats_.sentPackets++;
-                stats_.sentBytes += packetBytes;
+                if(packetSpacingRateBps_&&!accepted){
+                    // Rejected/stale data did not consume a link interval.
+                    // Refund reserved pacer credit; common IP budget owns charging.
+                    (reservedRepair?repairCreditBytes_:pacingCreditBytes_)+=packetBytes;
+                }
+                if(packetSpacingRateBps_&&accepted){
+                    const uint64_t interval=((packetBytes+28ull)*8000000ull+packetSpacingRateBps_-1)/packetSpacingRateBps_;
+                    // Anchor after dispatch: an idle/late wake never creates credit.
+                    lastSentCompletedUs_=NowMicroseconds();lastSentIpBytes_=packetBytes+28;
+                    nextSendTimeUs_=lastSentCompletedUs_+interval;
+                    if(observer_)observer_({"sent_interval",lastSentCompletedUs_,lastSentCompletedUs_,nextSendTimeUs_,packet.enqueueTimeUs,0,0,packetBytes+28,QueueSizeLocked(),packetSpacingRateBps_});
+                }
+                if(accepted){stats_.sentPackets++;stats_.sentBytes+=packetBytes;}
+                else ++stats_.dispatchRejectedPackets;
             }
         }
     }
@@ -604,6 +679,7 @@ namespace {
 
         const QueuedPacket& high = highPriorityQueue_.front();
         const QueuedPacket& normal = normalQueue_.front();
+        if(fifoOrder_){useHighPriority=high.enqueueOrder<normal.enqueueOrder;return true;}
         if (HasCreditForPacketLocked(high, true) ||
             !HasCreditForPacketLocked(normal, false)) {
             useHighPriority = true;
@@ -641,13 +717,16 @@ namespace {
         PacketPacingPriority incomingPriority
     ) {
         if (!normalQueue_.empty()) {
+            OutcomeLocked("drop_queue_full",normalQueue_.front());
             normalQueue_.pop_front();
         }
         else if (IsHighPriority(incomingPriority) &&
             !highPriorityQueue_.empty()) {
+            OutcomeLocked("drop_queue_full",highPriorityQueue_.front());
             highPriorityQueue_.pop_front();
         }
         else if (!highPriorityQueue_.empty()) {
+            OutcomeLocked("drop_queue_full",highPriorityQueue_.front());
             highPriorityQueue_.pop_front();
         }
         else {
@@ -667,6 +746,7 @@ namespace {
             ? highPriorityQueue_
             : normalQueue_;
 
+        if(fifoOrder_){queue.push_back(std::move(packet));return;}
         const int incomingRank = PriorityRank(priority);
         const uint64_t incomingDeadline =
             DeadlineSortKey(packet.deadlineUs);
@@ -714,6 +794,7 @@ namespace {
                         stats_.maxQueueDelayMs,
                         stats_.currentQueueDelayMs
                     );
+                OutcomeLocked("drop_expired",candidate);
                 queue.pop_front();
             }
 

@@ -3,6 +3,7 @@
 #include "FrameReassembler.h"
 
 #include <cstdint>
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -39,6 +40,7 @@ namespace net {
 
         void SetTargetDelayMs(uint32_t delayMs);
         uint32_t GetTargetDelayMs() const;
+        void SetGapWaitUs(uint64_t waitUs) { std::lock_guard<std::mutex> lock(mutex_); gapWaitUs_=(std::min)(waitUs,uint64_t{200000}); }
 
         void SetMaxBufferedFrames(uint32_t maxFrames);
         uint32_t GetMaxBufferedFrames() const;
@@ -83,6 +85,7 @@ namespace net {
         std::map<uint64_t, CompletedFrame> frames_;
 
         uint32_t targetDelayMs_ = 30;
+        uint64_t gapWaitUs_ = 0;
         uint32_t maxBufferedFrames_ = 8;
 
         bool hasLastReleasedFrame_ = false;

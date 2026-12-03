@@ -2,6 +2,7 @@
 #include "ReachFoundation.h"
 #include "ReachVisualControl.h"
 #include "ReachStateProtocol.h"
+#include "ReachLivePipeline.h"
 #include "../network/DecodeTrace.h"
 #include "../network/FrameReassembler.h"
 #include <map>
@@ -12,6 +13,7 @@ namespace reach {
 // Sequence denotes journal order; event_us remains the actual source clock.
 class DecodeJournal {
 public:
+    LivePipeline live; // Read-only UI projection; separate from RSTA state.
     explicit DecodeJournal(const std::filesystem::path& path){
         events_.open(path/"decode_events.csv");events_.exceptions(std::ios::badbit|std::ios::failbit);
         chunks_.open(path/"reassembly_events.csv");chunks_.exceptions(std::ios::badbit|std::ios::failbit);
@@ -22,6 +24,7 @@ public:
     void Start(uint64_t origin,uint64_t duration){std::lock_guard lock(mutex_);taskDeadline_=origin+duration;}
     void Event(const net::DecodeTraceEvent& e,uint64_t commandDeadline=0,uint64_t commandSequence=0){
         std::lock_guard lock(mutex_);const std::string kind=e.event;
+        live.Event(e);
         if(kind=="reassembled")lastComplete_=e.frameId;
         if(kind=="reference_uncertain")state_="ReferenceUncertain";
         if(kind=="recovery_pending")state_="RecoveryPending";
@@ -45,6 +48,7 @@ public:
     }
     void Chunks(const net::FrameAckInfo& a,const char* event,const char* outcome,uint64_t now){
         std::lock_guard lock(mutex_);
+        live.Recovery(a,event,outcome,now);
         report_.missingFrame=a.frameId;report_.missingChunks=a.missingChunkCount;report_.missingSnapshotUs=now;report_.recoveryDeadlineUs=a.recoveryDeadlineUs;report_.flags|=4;
         chunks_<<now<<','<<event<<','<<outcome<<','<<a.frameId<<','<<a.streamId<<','<<a.chunkCount<<','<<a.receivedChunkCount<<','<<a.missingChunkCount<<',';
         for(size_t n=0;n<a.missingChunkIndices.size();++n){if(n)chunks_<<';';chunks_<<a.missingChunkIndices[n];}

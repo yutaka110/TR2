@@ -1,4 +1,6 @@
+#include "DiagnosticJournal.h"
 #include "UdpReceiver.h"
+#include "FeedbackSequenceWindow.h"
 
 #include <algorithm>
 #include <chrono>
@@ -113,13 +115,13 @@ namespace {
         WSADATA wsaData{};
         int wsaResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
         if (wsaResult != 0) {
-            std::cerr << "[UdpReceiver] WSAStartup failed: " << wsaResult << "\n";
+            net::DiagnosticStderr() << "[UdpReceiver] WSAStartup failed: " << wsaResult << "\n";
             return false;
         }
 
         socket_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (socket_ == INVALID_SOCKET) {
-            std::cerr << "[UdpReceiver] socket failed: " << WSAGetLastError() << "\n";
+            net::DiagnosticStderr() << "[UdpReceiver] socket failed: " << WSAGetLastError() << "\n";
             WSACleanup();
             return false;
         }
@@ -130,7 +132,7 @@ namespace {
         addr.sin_addr.s_addr = htonl(loopbackOnly ? INADDR_LOOPBACK : INADDR_ANY);
 
         if (bind(socket_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-            std::cerr << "[UdpReceiver] bind failed: " << WSAGetLastError() << "\n";
+            net::DiagnosticStderr() << "[UdpReceiver] bind failed: " << WSAGetLastError() << "\n";
             closesocket(socket_);
             socket_ = INVALID_SOCKET;
             WSACleanup();
@@ -183,6 +185,7 @@ namespace {
             receiveThread_.join();
         }
 
+        if(comparisonCommon_)reassembler_.Clear();
         WSACleanup();
     }
 
@@ -837,6 +840,7 @@ namespace {
                 &fromLen
             ) : -1;
 
+            const uint64_t receiveTimeUs = NowMicroseconds(); // immediately after recvfrom
             if (!running_) {
                 break;
             }
@@ -854,8 +858,6 @@ namespace {
                 continue;
             }
 
-            const uint64_t receiveTimeUs = NowMicroseconds();
-
             if (static_cast<size_t>(received) < sizeof(uint32_t)) {
                 continue;
             }
@@ -868,7 +870,7 @@ namespace {
             if (magic == kRnvpMagic) {
                 if(GetEnvironmentVariableA("TR2_REACH_PACKET_TRACE",nullptr,0)) {
                     RnvpHeaderV1 h{};
-                    if(DecodeRnvpHeaderV1(buffer.data(),received,h))fprintf(stderr,"packet_rx,%u,%u,%u,%d\n",h.sequence,h.frameId,h.chunkIndex,received);
+                    if(DecodeRnvpHeaderV1(buffer.data(),received,h))std::osyncstream(net::DiagnosticStderr())<<"packet_rx,"<<h.sequence<<','<<h.frameId<<','<<h.chunkIndex<<','<<received<<'\n';
                 }
                 HandleRnvpPacket(
                     buffer.data(),
@@ -937,6 +939,7 @@ namespace {
                 receiveTimeUs,
                 &ackInfo
             );
+            if(arrivalObserver_)arrivalObserver_(ackInfo,receiveTimeUs);
 
             // ============================================================
             // ACK policy
@@ -952,8 +955,7 @@ namespace {
                 (header.flags & PacketFlag_LastChunk) != 0;
 
             bool ackSentForPacket = false;
-            if (ackInfo.valid && isLastChunk) {
-                SendRnvpAck(header, ackInfo, fromAddr);
+            if (ackInfo.valid && isLastChunk && SendRnvpAck(header, ackInfo, fromAddr)) {
                 ackSentForPacket = true;
 
                 if (ackInfo.missingChunkCount > 0) {
@@ -1049,7 +1051,7 @@ namespace {
             const double rttMs =
                 static_cast<double>(nowUs - pong.clientTimeUs) / 1000.0;
 
-            std::cout << "[RNVP] Pong received. RTT = "
+            net::DiagnosticStdout() << "[RNVP] Pong received. RTT = "
                 << rttMs << " ms\n";
         }
     }
@@ -1066,7 +1068,7 @@ namespace {
             return;
         }
 
-        std::cout << "[RNVP] Ack received. frameId="
+        net::DiagnosticStdout() << "[RNVP] Ack received. frameId="
             << ack.frameId
             << " receivedChunks="
             << ack.receivedChunkCount
@@ -1096,31 +1098,31 @@ namespace {
 
         switch (command) {
         case ControlCommand::SetJpegQuality:
-            std::cout << "[RNVP] Control: SetJpegQuality = "
+            net::DiagnosticStdout() << "[RNVP] Control: SetJpegQuality = "
                 << control.value << "\n";
             break;
 
         case ControlCommand::SetTargetFps:
-            std::cout << "[RNVP] Control: SetTargetFps = "
+            net::DiagnosticStdout() << "[RNVP] Control: SetTargetFps = "
                 << control.value << "\n";
             break;
 
         case ControlCommand::SetBitrateKbps:
-            std::cout << "[RNVP] Control: SetBitrateKbps = "
+            net::DiagnosticStdout() << "[RNVP] Control: SetBitrateKbps = "
                 << control.value << "\n";
             break;
 
         case ControlCommand::RequestKeyFrame:
-            std::cout << "[RNVP] Control: RequestKeyFrame\n";
+            net::DiagnosticStdout() << "[RNVP] Control: RequestKeyFrame\n";
             break;
 
         case ControlCommand::ResetStats:
-            std::cout << "[RNVP] Control: ResetStats\n";
+            net::DiagnosticStdout() << "[RNVP] Control: ResetStats\n";
             ResetStats();
             break;
 
         default:
-            std::cout << "[RNVP] Control: Unknown command = "
+            net::DiagnosticStdout() << "[RNVP] Control: Unknown command = "
                 << static_cast<int>(control.command)
                 << " value="
                 << control.value
@@ -1177,19 +1179,22 @@ namespace {
         );
 
         if (sent == SOCKET_ERROR) {
-            std::cerr << "[UdpReceiver] SendRnvpPong failed: "
+            net::DiagnosticStderr() << "[UdpReceiver] SendRnvpPong failed: "
                 << WSAGetLastError() << "\n";
         }
     }
 
-    void UdpReceiver::SendRnvpAck(
+    bool UdpReceiver::SendRnvpAck(
         const RnvpHeaderV1& dataHeader,
-        const FrameAckInfo& ackInfo,
+        const FrameAckInfo& candidate,
         const sockaddr_in& toAddr
     ) {
         if (socket_ == INVALID_SOCKET) {
-            return;
+            return false;
         }
+
+        FrameAckInfo ackInfo=candidate;
+        if(!reassembler_.ApproveMissingAck(ackInfo,NowMicroseconds(),kFrameNackMinRecoverySlackUs))return false;
 
         AckPayload ack{};
         ack.frameId = ackInfo.frameId;
@@ -1225,7 +1230,10 @@ namespace {
         EncodeRnvpHeaderV1(packet.data(), header);
         EncodeAckPayload(packet.data() + kRnvpHeaderV1Size, ack);
 
-        const int sent = sendHook_?sendHook_(socket_,std::span<const uint8_t>(packet.data(),packet.size()),toAddr):sendto(
+        const uint64_t deadline=ackInfo.missingChunkCount&&ackInfo.recoveryDeadlineUs>kFrameNackMinRecoverySlackUs?
+            ackInfo.recoveryDeadlineUs-kFrameNackMinRecoverySlackUs:0;
+        const int sent = deadline&&deadlineSendHook_?deadlineSendHook_(socket_,packet,toAddr,deadline):
+            sendHook_?sendHook_(socket_,std::span<const uint8_t>(packet.data(),packet.size()),toAddr):sendto(
             socket_,
             reinterpret_cast<const char*>(packet.data()),
             static_cast<int>(packet.size()),
@@ -1235,9 +1243,10 @@ namespace {
         );
 
         if (sent == SOCKET_ERROR) {
-            std::cerr << "[UdpReceiver] SendRnvpAck failed: "
+            net::DiagnosticStderr() << "[UdpReceiver] SendRnvpAck failed: "
                 << WSAGetLastError() << "\n";
         }
+        return sent==static_cast<int>(packet.size()); // zero/-2 are pre-send rejection, not success
     }
 
     uint64_t UdpReceiver::CalculateDynamicNackDeadlineUs(
@@ -1460,11 +1469,11 @@ namespace {
             syntheticHeader.streamId = ackInfo.streamId;
             syntheticHeader.frameId = ackInfo.frameId;
 
-            SendRnvpAck(
+            if(!SendRnvpAck(
                 syntheticHeader,
                 ackInfo,
                 lastRnvpDataAddr_
-            );
+            ))continue;
 
             stats_.OnDeadlineNackSent(
                 ackInfo.missingChunkCount,
@@ -1496,6 +1505,10 @@ namespace {
         const RnvpHeaderV1& dataHeader,
         uint64_t receiveTimeUs
     ) {
+        if(transportFeedbackStream_!=dataHeader.streamId){
+            pendingTransportFeedback_.clear();hasLastTransportFeedbackSequence_=false;
+            transportFeedbackStream_=dataHeader.streamId;
+        }
         if (!hasLastTransportFeedbackSequence_) {
             hasLastTransportFeedbackSequence_ = true;
             lastTransportFeedbackSequence_ = dataHeader.sequence;
@@ -1554,16 +1567,10 @@ namespace {
             return;
         }
 
-        const size_t entryCount = (std::min)(
-            pendingTransportFeedback_.size(),
-            kMaxTransportFeedbackEntries
-        );
+        const auto [baseSequence,entryCount] = FeedbackSequenceWindow(pendingTransportFeedback_,kMaxTransportFeedbackEntries);
         if (entryCount == 0) {
             return;
         }
-
-        const uint32_t baseSequence =
-            pendingTransportFeedback_.front().sequence;
 
         uint64_t referenceReceiveTimeUs = 0;
         for (size_t i = 0; i < entryCount; ++i) {
@@ -1589,13 +1596,7 @@ namespace {
                 pendingTransportFeedback_.front();
 
             TransportFeedbackEntry entry{};
-            const uint32_t sequenceDelta =
-                pending.sequence >= baseSequence
-                ? pending.sequence - baseSequence
-                : 0;
-            entry.sequenceDelta = static_cast<uint16_t>(
-                (std::min)(sequenceDelta, 0xFFFFu)
-            );
+            entry.sequenceDelta = static_cast<uint16_t>(pending.sequence-baseSequence);
 
             if (pending.received) {
                 entry.flags = TransportFeedbackFlag_Received;
@@ -1632,7 +1633,7 @@ namespace {
             static_cast<uint8_t>(PacketType::TransportFeedback);
         header.headerSize = static_cast<uint16_t>(kRnvpHeaderV1Size);
         header.sequence = NextRNVPSequence();
-        header.streamId = 1;
+        header.streamId = transportFeedbackStream_;
         header.frameId = 0;
         header.chunkIndex = 0;
         header.chunkCount = 0;
@@ -1657,7 +1658,7 @@ namespace {
         );
 
         if (sent == SOCKET_ERROR) {
-            std::cerr << "[UdpReceiver] SendTransportFeedback failed: "
+            net::DiagnosticStderr() << "[UdpReceiver] SendTransportFeedback failed: "
                 << WSAGetLastError() << "\n";
             return;
         }
@@ -1714,13 +1715,13 @@ namespace {
         );
 
         if (sent == SOCKET_ERROR) {
-            std::cerr << "[UdpReceiver] SendRnvpControl failed: "
+            net::DiagnosticStderr() << "[UdpReceiver] SendRnvpControl failed: "
                 << WSAGetLastError() << "\n";
             return;
         }
 
         if (command == ControlCommand::RequestKeyFrame) {
-            std::cout << "[UdpReceiver] RequestKeyFrame sent. frameId="
+            net::DiagnosticStdout() << "[UdpReceiver] RequestKeyFrame sent. frameId="
                 << value << "\n";
         }
     }

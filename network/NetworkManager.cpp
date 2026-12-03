@@ -1,3 +1,4 @@
+#include "DiagnosticJournal.h"
 #include "NetworkManager.h"
 
 #include <algorithm>
@@ -72,10 +73,10 @@ namespace {
     }
 
     void NetworkDebugLog(const std::string& message) {
-        OutputDebugStringA(message.c_str());
-        OutputDebugStringA("\n");
+        if(!net::DiagnosticsDeferred())OutputDebugStringA(message.c_str());
+        if(!net::DiagnosticsDeferred())OutputDebugStringA("\n");
 
-        std::cout << message << "\n";
+        net::DiagnosticStdout() << message << "\n";
     }
 
     std::string MakeTraceTimestamp() {
@@ -109,8 +110,8 @@ namespace {
         return escaped;
     }
 
-    std::ofstream& RetransmitTraceFile() {
-        static std::ofstream file;
+    net::DiagnosticFile& RetransmitTraceFile() {
+        static net::DiagnosticFile file;
         static bool initialized = false;
         if (initialized) {
             return file;
@@ -118,7 +119,7 @@ namespace {
 
         initialized = true;
         std::error_code ec;
-        std::filesystem::create_directories("logs", ec);
+        if(!net::DiagnosticsDeferred())std::filesystem::create_directories("logs", ec);
         const std::filesystem::path path =
             std::filesystem::path("logs") /
             ("retransmit_trace_" + MakeTraceTimestamp() + ".csv");
@@ -205,7 +206,9 @@ namespace {
         const char* repairPolicy,
         const char* context
     ) {
-        std::ofstream& file = RetransmitTraceFile();
+        static std::mutex journalMutex;
+        std::lock_guard journalLock(journalMutex);
+        net::DiagnosticFile& file = RetransmitTraceFile();
         if (!file) {
             return;
         }
@@ -236,8 +239,8 @@ namespace {
         file.flush();
     }
 
-    std::ofstream& RepairRaceOpportunityTraceFile() {
-        static std::ofstream file;
+    net::DiagnosticFile& RepairRaceOpportunityTraceFile() {
+        static net::DiagnosticFile file;
         static bool initialized = false;
         if (initialized) {
             return file;
@@ -245,7 +248,7 @@ namespace {
 
         initialized = true;
         std::error_code ec;
-        std::filesystem::create_directories("logs", ec);
+        if(!net::DiagnosticsDeferred())std::filesystem::create_directories("logs", ec);
         const std::filesystem::path path =
             std::filesystem::path("logs") /
             ("repair_race_opportunity_trace_" + MakeTraceTimestamp() + ".csv");
@@ -352,7 +355,9 @@ namespace {
         const std::string& budgetReason,
         const char* context
     ) {
-        std::ofstream& file = RepairRaceOpportunityTraceFile();
+        static std::mutex journalMutex;
+        std::lock_guard journalLock(journalMutex);
+        net::DiagnosticFile& file = RepairRaceOpportunityTraceFile();
         if (!file) {
             return;
         }
@@ -617,9 +622,9 @@ NetworkManager::NetworkManager(const std::string& ip, uint16_t port) {
         [this](const std::vector<uint8_t>& packet, const char* context) {
             return ShouldDropQueuedRepairPacket(packet, context);
         });
-    packetPacer_.Start(
+    packetPacer_.StartWithResult(
         [this](std::vector<uint8_t>&& packet, const char* context) {
-            SendPacketWithSimulation(std::move(packet), context);
+            return SendPacketWithSimulation(std::move(packet), context);
         });
 }
 
@@ -654,7 +659,7 @@ void NetworkManager::SendUDPFragmented(const std::vector<uint8_t>& data, uint32_
 
     const size_t chunkCountSizeT = (totalSize + maxPayload - 1) / maxPayload;
     if (chunkCountSizeT == 0 || chunkCountSizeT > (std::numeric_limits<uint16_t>::max)()) {
-        std::cerr << "[NetworkManager] SendUDPFragmented: data too large. chunkCount="
+        net::DiagnosticStderr() << "[NetworkManager] SendUDPFragmented: data too large. chunkCount="
             << chunkCountSizeT << "\n";
         return;
     }
@@ -754,7 +759,7 @@ void NetworkManager::SendRNVPFragmentedInternal(
 
     const size_t chunkCountSizeT = (totalSize + maxPayload - 1) / maxPayload;
     if (chunkCountSizeT == 0 || chunkCountSizeT > (std::numeric_limits<uint16_t>::max)()) {
-        std::cerr << "[NetworkManager] SendRNVPFragmented: data too large. chunkCount="
+        net::DiagnosticStderr() << "[NetworkManager] SendRNVPFragmented: data too large. chunkCount="
             << chunkCountSizeT << "\n";
         return;
     }
@@ -3167,7 +3172,7 @@ void NetworkManager::RNVPControlReceiveLoop() {
                 continue;
             }
 
-            std::cerr << "[NetworkManager] RNVPControlReceiveLoop recvfrom failed: "
+            net::DiagnosticStderr() << "[NetworkManager] RNVPControlReceiveLoop recvfrom failed: "
                 << error << "\n";
             continue;
         }
@@ -3326,7 +3331,7 @@ void NetworkManager::HandleRnvpAck(
         ackKeyFrame,
         missingRate);
 
-    std::cout << "[NetworkManager] RNVP Ack received. frameId="
+    net::DiagnosticStdout() << "[NetworkManager] RNVP Ack received. frameId="
         << ack.frameId
         << " receivedChunks="
         << ack.receivedChunkCount
@@ -3957,17 +3962,17 @@ void NetworkManager::HandleRnvpControl(
 
     switch (command) {
     case net::ControlCommand::SetJpegQuality:
-        std::cout << "[NetworkManager] Control: SetJpegQuality = "
+        net::DiagnosticStdout() << "[NetworkManager] Control: SetJpegQuality = "
             << control.value << "\n";
         break;
 
     case net::ControlCommand::SetTargetFps:
-        std::cout << "[NetworkManager] Control: SetTargetFps = "
+        net::DiagnosticStdout() << "[NetworkManager] Control: SetTargetFps = "
             << control.value << "\n";
         break;
 
     case net::ControlCommand::SetBitrateKbps:
-        std::cout << "[NetworkManager] Control: SetBitrateKbps = "
+        net::DiagnosticStdout() << "[NetworkManager] Control: SetBitrateKbps = "
             << control.value << "\n";
         break;
 
@@ -3977,15 +3982,15 @@ void NetworkManager::HandleRnvpControl(
             forceNextKeyFrame_.store(true, std::memory_order_relaxed);
             ackKeyFrameRequestCount_++;
         }
-        std::cout << "[NetworkManager] Control: RequestKeyFrame\n";
+        net::DiagnosticStdout() << "[NetworkManager] Control: RequestKeyFrame\n";
         break;
 
     case net::ControlCommand::ResetStats:
-        std::cout << "[NetworkManager] Control: ResetStats\n";
+        net::DiagnosticStdout() << "[NetworkManager] Control: ResetStats\n";
         break;
 
     default:
-        std::cout << "[NetworkManager] Control: Unknown command = "
+        net::DiagnosticStdout() << "[NetworkManager] Control: Unknown command = "
             << static_cast<int>(control.command)
             << " value="
             << control.value
@@ -4476,6 +4481,10 @@ void NetworkManager::SetPacingTargetBitrateKbps(uint32_t bitrateKbps) {
 
 net::PacketPacerStats NetworkManager::GetPacingStats() const {
     return packetPacer_.GetStats();
+}
+
+void NetworkManager::SetPacketSpacingRateBps(uint32_t rateBps) {
+    packetPacer_.SetPacketSpacingRateBps(rateBps);
 }
 
 void NetworkManager::SetFecEnabled(bool enabled) {
@@ -5395,7 +5404,7 @@ bool NetworkManager::SendPacketRaw(
     );
 
     if (sent == SOCKET_ERROR) {
-        std::cerr << "[NetworkManager] "
+        net::DiagnosticStderr() << "[NetworkManager] "
             << context
             << " sendto failed: "
             << WSAGetLastError()
@@ -5407,7 +5416,7 @@ bool NetworkManager::SendPacketRaw(
     if(GetEnvironmentVariableA("TR2_REACH_PACKET_TRACE",nullptr,0)) {
         net::RnvpHeaderV1 h{};
         if(net::DecodeRnvpHeaderV1(packetData,packetSize,h))
-            fprintf(stderr,"packet_tx,%u,%u,%u,%zu\n",h.sequence,h.frameId,h.chunkIndex,packetSize);
+            std::osyncstream(net::DiagnosticStderr())<<"packet_tx,"<<h.sequence<<','<<h.frameId<<','<<h.chunkIndex<<','<<packetSize<<'\n';
     }
 
     return true;
@@ -5433,7 +5442,7 @@ void NetworkManager::SendPacedPacketWithSimulation(
     }
 }
 
-void NetworkManager::SendPacketWithSimulation(
+bool NetworkManager::SendPacketWithSimulation(
     std::vector<uint8_t>&& packet,
     const char* context
 ) {
@@ -5441,8 +5450,7 @@ void NetworkManager::SendPacketWithSimulation(
     TrackSentRnvpDataPacket(packet.data(), packet.size(), nowUs);
 
     if (!networkSimulator_.IsEnabled()) {
-        SendPacketRaw(packet.data(), packet.size(), context);
-        return;
+        return SendPacketRaw(packet.data(), packet.size(), context);
     }
 
     networkSimulator_.SubmitPacket(
@@ -5451,6 +5459,7 @@ void NetworkManager::SendPacketWithSimulation(
     );
 
     FlushNetworkSimulator();
+    return true; // simulator admission, not delivery; research uses external links
 }
 
 void NetworkManager::TrackSentRnvpDataPacket(

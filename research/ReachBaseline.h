@@ -10,7 +10,7 @@ namespace reach {
 class Baseline {
     struct Frame {uint64_t capture,bytes;uint16_t rounds;uint32_t repairs=0;};
     std::string mode_;double lambda_;uint32_t ceiling_;
-    std::mutex mutex_;BufferedLog feedback_,decisions_,candidates_,repairs_,states_;
+    std::mutex mutex_;BufferedLog feedback_,decisions_,candidates_,repairs_,states_,timing_;
     BaselineState state_;uint64_t stateId_=0;
     uint64_t feedbackId_=0,lastFeedbackUs_=0,nextPing_=0,nacks_=0,lastSequence_=0,lastOfferUs_=0;
     double loss_=.01,burst_=.01,rttUs_=40000;bool lastMissing_=false;

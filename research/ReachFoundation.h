@@ -15,6 +15,17 @@ struct FoundationConfig {
     bool boundedLink=false;
     bool budgeted=false;IpBudgetConfig ipBudget;
     bool stateFeedback=false;
+    // Optional, explicit receiver comparison; omitted configurations retain OFF.
+    bool receiverCommonConfigured=false,receiverComparisonCommon=false;
+    bool receiverRecoveryConfigured=false, idrPassiveCompletion=false;
+    bool receiverDeltaConfigured=false, deltaPassiveCompletion=false;
+    bool receiverGapConfigured=false;uint64_t receiverGapWaitUs=20000;
+    bool receiverCaptureRequiredConfigured=false,receiverRequireCapture=false;
+    bool senderSpacingConfigured=false;uint32_t senderSpacingRateBps=0;
+    bool senderControlConfigured=false,senderCongestion=false,senderTransition=false;
+    bool senderEvidenceConfigured=false,senderValidateFeedback=false,senderConditionalTransition=false;
+    bool senderRecoveryConfigured=false,senderFloorRecheck=false;
+    bool senderLifetimeConfigured=false,senderRetainInflight=false;
     std::string baseline;double baselineLambda=.1;
     LinkConfig uplink,downlink;
     bool HasVisualControl() const {return stage=="visual_control"||stage=="command_udp";}

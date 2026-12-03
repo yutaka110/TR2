@@ -3,7 +3,36 @@
 #include <cstdlib>
 namespace reach {
 namespace {std::string Hex(std::span<const uint8_t> bytes){std::string result;for(auto b:bytes){result+="0123456789abcdef"[b>>4];result+="0123456789abcdef"[b&15];}return result;}}
-ActionExecution::ActionExecution(BudgetTransport& budget,const std::filesystem::path& path,NetworkManager* network,int task,bool scheduled,bool comparison,double lambda):budget_(budget),network_(network),task_(task),predict_(network!=nullptr),scheduled_(scheduled){
+ActionExecution::ActionExecution(BudgetTransport& budget,const std::filesystem::path& path,NetworkManager* network,int task,bool scheduled,bool comparison,double lambda,bool congestion,bool transition,uint32_t maximum,bool validateFeedback,bool conditionalTransition,bool floorRecheck,bool flightRetention):budget_(budget),network_(network),task_(task),predict_(network!=nullptr),scheduled_(scheduled),congestionEnabled_(congestion),transitionEnabled_(transition),validateFeedback_(validateFeedback),conditionalTransition_(conditionalTransition),congestion_(maximum,floorRecheck),flightRetention_(flightRetention){
+    if(flightRetention){
+        if(!scheduled||!comparison||!network||maximum<1000000)throw std::runtime_error("flight retention requires paced G4-04");
+        flightLog_.open(path/"flight_metadata.csv");flightLog_.exceptions(std::ios::badbit|std::ios::failbit);
+        flightLog_<<"event_us,event,frame_id,stream_id,generation,capture_us,authorization_id,group,remaining_original,cache_size,detail,wire_event_us,chunk_index,kind\n";
+        std::ofstream(path/"flight_metadata_model.json")<<R"({"version":"flight_metadata_v1","capacity":16,"candidate_frames":4,"deadline_us":200000,"payload_retained":false,"repairs_extended":false,"generation_policy":"release_on_change; existing four-frame IDR guard unchanged","completion":"unique successful original DATA and selected FEC send; not delivery ACK","overflow":"reject_new_retention","cache_size_phase":"retained is after insert; release is before erase"})";
+    }
+    if(floorRecheck&&(!congestion||!validateFeedback))throw std::runtime_error("floor recheck requires verified congestion control");
+    if(validateFeedback&&!congestion||conditionalTransition&&!transition)throw std::runtime_error("invalid sender evidence options");
+    if(congestion||transition){
+        if(!scheduled||!network)throw std::runtime_error("sender control requires scheduler");
+        senderControl_.open(path/"sender_control.csv");transitionLog_.open(path/"idr_transition.csv");
+        for(auto* l:{&senderControl_,&transitionLog_})l->exceptions(std::ios::badbit|std::ios::failbit);
+        senderControl_<<"event_us,feedback_id,feedback_us,queued_bytes,samples,missing,last_sample_us,queue_us,before_bps,after_bps,encoder_bps,reason\n";
+        transitionLog_<<"event_us,event,generation,idr_frame,grace_until_us,retained_frames\n";
+        if(congestion){encoderRate_=congestion_.EncoderRate();
+            senderRecovery_.open(path/"sender_recovery.csv");senderRecovery_.exceptions(std::ios::badbit|std::ios::failbit);
+            senderRecovery_<<"event_us,event,before_bps,after_bps,last_pressure_us,last_rate_change_us,review_before_us,review_after_us,loss,silence,floor_queue_only,preserved_review\n";
+            std::ofstream(path/"sender_recovery_model.json")<<"{\"version\":\"sender_recovery_v1\",\"floor_recheck\":"<<(floorRecheck?"true":"false")<<",\"review_interval_us\":1000000,\"queue_high_us\":60000,\"queue_low_us\":20000,\"scope\":\"preserve review only for queue-only pressure at minimum rate; loss and silence reset cooldown\"}";
+        }
+        if(validateFeedback){feedbackEvidence_.open(path/"feedback_evidence.csv");feedbackEvidence_.exceptions(std::ios::badbit|std::ios::failbit);
+            feedbackEvidence_<<"event_us,feedback_id,stream_id,sequence,flags,sent_us,pending_us,sample,reason\n";
+            sentEvidence_.open(path/"sent_evidence.csv");sentEvidence_.exceptions(std::ios::badbit|std::ios::failbit);
+            sentEvidence_<<"event_us,stream_id,sequence,ip_bytes\n";}
+        if(conditionalTransition){transitionAdmission_.open(path/"transition_admission.csv");transitionAdmission_.exceptions(std::ios::badbit|std::ios::failbit);
+            transitionAdmission_<<"event_us,generation,idr_frame,remaining_ip,queue_ip,old_deadline_us,idr_deadline_us,idr_ip,materialized,estimate_us,allowed,reason,frames\n";}
+        std::ofstream(path/"sender_evidence_model.json")<<"{\"version\":\"sender_evidence_v1\",\"validate_feedback\":"<<(validateFeedback?"true":"false")<<",\"conditional_transition\":"<<(conditionalTransition?"true":"false")<<",\"history_capacity\":4096,\"history_lifetime_us\":2000000,\"missing_wait_us\":40000,\"transition_estimate_rate_bps\":1000000,\"transition_dispatch_margin_us\":2000,\"idr_schedule_margin_us\":20000}";
+        std::ofstream(path/"sender_control_model.json")<<R"({"version":"sender_control_v1","congestion_control":)"<<(congestion?"true":"false")<<R"(,"idr_transition_guard":)"<<(transition?"true":"false")
+            <<R"(,"maximum_bps":)"<<maximum<<R"(,"minimum_bps":1000000,"period_us":200000,"increase_bps":100000,"increase_interval_us":1000000,"decrease_ratio":0.8,"encoder_fraction":0.55,"encoder_max_bps":1500000,"grace_us":40000,"retired_metadata_max":4,"pacer_order":"FIFO when transition enabled","scope":"causal sender heuristic; no capacity oracle; first IDR send is not receipt confirmation"})";
+    }
     if(comparison){
         char variant[32]{};const auto n=GetEnvironmentVariableA("TR2_REACH_SCHEDULER_VARIANT",variant,32);
         if(n>=32)throw std::runtime_error("scheduler variant too long");const std::string mode=n?variant:"joint";
@@ -30,7 +59,7 @@ ActionExecution::ActionExecution(BudgetTransport& budget,const std::filesystem::
     for(auto* l:{&candidates_,&events_,&wire_})l->exceptions(std::ios::badbit|std::ios::failbit);
     candidates_<<"decision_id,event_us,frame_id,stream_id,generation,active_generation,capture_us,payload_bytes,remaining_ip,kind,group,ip_bytes,eligible,reason,selected,offered,missing_count,repair_requests,refresh_wanted,refresh_pending,last_refresh_us,missing_chunks\n";
     events_<<"event_us,event,frame_id,generation,decision_id,related_frame\n";
-    wire_<<"event_us,frame_id,stream_id,chunk_index,kind,authorization_id,generation,active_generation,capture_us,ip_bytes,result,status\n";
+    wire_<<"event_us,frame_id,stream_id,chunk_index,kind,authorization_id,generation,active_generation,capture_us,ip_bytes,result,status,transition_until_us,committed_generation\n";
     std::string actionContract=R"({"version":"G4-01-v1","policy":"wiring_only_protect_group4_else_fresh","max_frame_metadata":4,"candidate_count":7,"deadline_us":200000,"repair_request_limit":2,"idr_cooldown_us":500000,"refresh_timeout":"remain_pending_until_verified_output_or_session_end","candidate_trigger":"encoded_AU_or_native_repair_or_encoder_input","planning_period_ms":null,"success_prediction":false,"state_prediction":false,"budget":"existing_shared_IP_admission_at_actual_sendto","parity":"existing_RNVP_XOR_data_plus_parity_bundle","repair":"existing_received_ACK_cache_and_native_TTL_filters","wire_authorization":"authorization_at_send_not_enqueue_identity"})";
     if(predict_){const std::string old="wiring_only_protect_group4_else_fresh";actionContract.replace(actionContract.find(old),old.size(),"development_cyclic_fresh_g2_g4_g8");}
     std::ofstream(path/"action_model.json")<<actionContract;
@@ -49,6 +78,12 @@ ActionExecution::ActionExecution(BudgetTransport& budget,const std::filesystem::
         std::ofstream(path/"prediction_model.json")<<R"({"version":"G4-03-v1","source_model":"G4-02-v2 fixed-continuation path library","inference":"raw short-horizon ranking with support checks; changed-policy accuracy unverified","calibration_used_for_selection":false,"horizon_us":200000,"max_neighbors":64,"min_neighbors":8,"min_runs":2,"state_lifetime_us":250000,"unknown_probability":-1})";
     }
 }
+std::vector<ActionTicket> ActionExecution::Plans(const DecisionSnapshot& s)const{
+    auto plans=ActionCandidates(s);
+    if(transitionEnabled_&&s.hasFrame&&!s.frame.idr&&s.frame.generation==generation_&&committedGeneration_<generation_)
+        for(size_t i=1;i<=4;++i)if(plans[i].eligible){plans[i].eligible=false;plans[i].reason="awaiting_idr_dispatch";}
+    return plans;
+}
 uint64_t ActionExecution::Record(const DecisionSnapshot& s,const std::vector<ActionTicket>& cs,size_t selected,uint32_t id){
     const auto d=++decision_;
     for(size_t i=0;i<cs.size();++i){const auto& c=cs[i];
@@ -66,7 +101,7 @@ bool ActionExecution::Plan(uint32_t id,uint32_t stream,uint64_t capture,uint64_t
     while(frames_.size()>4)frames_.erase(frames_.begin());
     DecisionSnapshot s;s.now=now;s.generation=generation_;s.remainingIp=budget_.RemainingUplinkBytes();s.frame=entry.frame;s.hasFrame=true;
     s.lastRefresh=refresh_.Last();s.refreshPending=refresh_.Pending();
-    const auto plans=ActionCandidates(s);size_t chosen=plans[3].eligible?3:plans[1].eligible?1:0; // group4 else unprotected, not a research performance policy
+    const auto plans=Plans(s);size_t chosen=plans[3].eligible?3:plans[1].eligible?1:0; // group4 else unprotected, not a research performance policy
     if(predict_){const size_t explore=1+(id%4);chosen=plans[explore].eligible?explore:plans[1].eligible?1:0;}
     auto& current=frames_.at(id);current.offeredDecision=Record(s,plans,chosen,id);
     current.frame.offered=chosen!=0;current.group=plans[chosen].group;
@@ -81,7 +116,7 @@ bool ActionExecution::Repair(uint32_t id,std::span<const uint16_t> chunks){
     const auto it=frames_.find(id);s.hasFrame=it!=frames_.end();if(s.hasFrame){s.frame=it->second.frame;s.repairRequests=it->second.repairs;}
     if(scheduled_){if(it!=frames_.end())it->second.pendingMissing.assign(chunks.begin(),chunks.end());
         events_<<s.now<<",repair_queued,"<<id<<','<<s.frame.generation<<",0,0\n";return false;}
-    s.missing.assign(chunks.begin(),chunks.end());const auto cs=ActionCandidates(s);const size_t chosen=cs[5].eligible?5:0;
+    s.missing.assign(chunks.begin(),chunks.end());const auto cs=Plans(s);const size_t chosen=cs[5].eligible?5:0;
     const auto d=Record(s,cs,chosen,id);
     if(chosen){auto& e=it->second;e.repairDecision=d;++e.repairs;e.missing.insert(chunks.begin(),chunks.end());}
     events_<<s.now<<','<<(chosen?"repair_authorized":"repair_rejected")<<','<<id<<','<<s.frame.generation<<','<<d<<",0\n";
@@ -92,7 +127,7 @@ bool ActionExecution::Request(uint32_t input,bool wanted){
     if(scheduled_&&!refreshPermit_)return false;
     DecisionSnapshot s;s.now=MonotonicUs();s.generation=generation_;s.remainingIp=budget_.RemainingUplinkBytes();s.refreshWanted=true;s.refreshPending=refresh_.Pending();s.lastRefresh=refresh_.Last();
     if(scheduled_&&s.now-refreshPermitUs_>=200000){schedulerExecution_<<refreshPermit_<<','<<s.now<<",0,"<<input<<",REFRESH,permit_expired\n";refreshPermit_=0;return false;}
-    const auto cs=ActionCandidates(s);const size_t chosen=cs[6].eligible?6:0;const auto d=Record(s,cs,chosen,input);
+    const auto cs=Plans(s);const size_t chosen=cs[6].eligible?6:0;const auto d=Record(s,cs,chosen,input);
     if(chosen)refresh_.Issued(s.now,input);
     if(scheduled_){schedulerExecution_<<refreshPermit_<<','<<s.now<<','<<d<<','<<input<<",REFRESH,"<<(chosen?"issued":"rejected")<<'\n';refreshPermit_=0;}
     events_<<s.now<<','<<(chosen?"idr_request":"idr_suppressed")<<','<<input<<','<<generation_<<','<<d<<','<<refresh_.PendingFrame()<<'\n';
@@ -104,26 +139,49 @@ int ActionExecution::Send(SOCKET socket,std::span<const uint8_t> bytes,const soc
     if(!net::DecodeRnvpHeaderV1(bytes.data(),bytes.size(),h))return budget_.Send(true,socket,bytes,address);
     const bool media=h.packetType==static_cast<uint8_t>(net::PacketType::Data)||h.packetType==static_cast<uint8_t>(net::PacketType::Fec);
     if(!media)return budget_.Send(true,socket,bytes,address);
+    PruneFlight(now);
     const auto kind=IpPacketClass(bytes);uint64_t authorization=0,gen=0,capture=0;std::string status="metadata_unavailable";
-    const auto it=frames_.find(h.frameId);
-    if(it!=frames_.end()){
-        const auto& e=it->second;gen=e.frame.generation;capture=e.frame.capture;authorization=e.offeredDecision;
+    auto it=frames_.find(h.frameId);auto old=retiring_.find(h.frameId);
+    Entry* entry=it!=frames_.end()?&it->second:old!=retiring_.end()?&old->second:nullptr;
+    auto* meta=entry?static_cast<FlightAuthorization*>(entry):(flightRetention_?flight_.Find(h.frameId):nullptr);
+    const bool retained=meta&&!entry;
+    const auto committedBefore=committedGeneration_;
+    if(meta){
+        const auto& e=*meta;gen=e.frame.generation;capture=e.frame.capture;authorization=e.offeredDecision;
         DecisionSnapshot s;s.now=now;s.generation=generation_;s.frame=e.frame;s.hasFrame=true;status=ActionFrameCheck(s);
+        if(status=="generation_changed"&&AllowTransitionPacket(transitionEnabled_&&(!conditionalTransition_||retiring_.count(h.frameId)),now,capture,gen,generation_,transitionUntil_,committedGeneration_,e.frame.offered,net::HasPacketFlag(h.flags,net::PacketFlag_Retransmit)))status="eligible";
         if(status=="eligible"&&h.streamId!=e.frame.stream)status="stream_changed";
         if(status=="eligible"&&!e.frame.offered)status="not_offered";
         if(net::HasPacketFlag(h.flags,net::PacketFlag_Retransmit)){
-            authorization=e.repairDecision;
-            if(status=="eligible"&&(!authorization||!e.missing.count(h.chunkIndex)))status="repair_not_authorized";
+            authorization=entry?entry->repairDecision:0;
+            if(status=="eligible"&&(!entry||!authorization||!entry->missing.count(h.chunkIndex)))status="repair_not_authorized";
         }else if(status=="eligible"&&h.packetType==static_cast<uint8_t>(net::PacketType::Fec)&&!e.group)status="fec_not_selected";
+        if(flightRetention_&&status=="eligible"&&!net::HasPacketFlag(h.flags,net::PacketFlag_Retransmit)&&
+            !OriginalFragments::Valid(e.frame.bytes,e.group,h.packetType==static_cast<uint8_t>(net::PacketType::Fec),h.chunkIndex,h.chunkCount))status="fragment_not_selected";
     }
-    const int result=status=="eligible"?budget_.Send(true,socket,bytes,address,capture+200000):0;
+    const auto deadline=transitionEnabled_&&gen!=generation_?std::min(capture+200000,transitionUntil_):capture+200000;
+    const int result=status=="eligible"?budget_.Send(true,socket,bytes,address,deadline):0;
     if(status=="eligible")status=result==static_cast<int>(bytes.size())?"sent":result==BudgetTransport::ExpiredBeforeAdmission?"expired_during_budget_wait":result==0?"budget_rejected":"send_error";
-    wire_<<now<<','<<h.frameId<<','<<h.streamId<<','<<h.chunkIndex<<','<<kind<<','<<authorization<<','<<gen<<','<<generation_<<','<<capture<<','<<bytes.size()+28<<','<<result<<','<<status<<'\n';
+    if(status=="sent"){
+        const auto completed=MonotonicUs();
+        if(validateFeedback_){sentHistory_.Sent(h.streamId,h.sequence,completed);sentEvidence_<<completed<<','<<h.streamId<<','<<h.sequence<<','<<bytes.size()+28<<'\n';}
+        if(entry&&!net::HasPacketFlag(h.flags,net::PacketFlag_Retransmit))entry->originalSentIp+=bytes.size()+28;
+        if(flightRetention_&&meta&&!net::HasPacketFlag(h.flags,net::PacketFlag_Retransmit))meta->original.Mark(meta->frame.bytes,meta->group,h.packetType==static_cast<uint8_t>(net::PacketType::Fec),h.chunkIndex,h.chunkCount);
+    }
+    if(transitionEnabled_&&status=="sent"&&meta&&meta->frame.idr&&gen==generation_&&committedGeneration_<gen){
+        committedGeneration_=gen;transitionLog_<<MonotonicUs()<<",first_idr_sent,"<<gen<<','<<h.frameId<<','<<transitionUntil_<<','<<retiring_.size()<<'\n';
+    }
+    wire_<<now<<','<<h.frameId<<','<<h.streamId<<','<<h.chunkIndex<<','<<kind<<','<<authorization<<','<<gen<<','<<generation_<<','<<capture<<','<<bytes.size()+28<<','<<result<<','<<status<<','<<transitionUntil_<<','<<committedBefore<<'\n';
+    if(retained){
+        const auto completed=MonotonicUs();FlightEvent(completed,"use",*meta,status.c_str(),now,h.chunkIndex,kind.c_str());
+        if(!meta->original.Remaining(meta->frame.bytes,meta->group)){FlightEvent(completed,"release",*meta,"original_complete");flight_.Erase(h.frameId);}
+    }
     return result==BudgetTransport::ExpiredBeforeAdmission?0:result;
 }
 void ActionExecution::Close(){StopScheduler();std::lock_guard lock(mutex_);if(closed_)return;closed_=true;
+    if(flightRetention_){const auto now=MonotonicUs();flight_.Clear([&](const auto& e,const char* reason){FlightEvent(now,"release",e,reason);});flightLog_.close();}
     if(refresh_.Pending())events_<<MonotonicUs()<<",idr_unresolved,"<<refresh_.PendingFrame()<<','<<generation_<<",0,0\n";
-    candidates_.close();events_.close();wire_.close();if(predict_){predictions_.close();predictionFeedback_.close();}
+    candidates_.close();events_.close();wire_.close();if(validateFeedback_){feedbackEvidence_.close();sentEvidence_.close();}if(conditionalTransition_)transitionAdmission_.close();if(congestionEnabled_||transitionEnabled_){senderControl_.close();transitionLog_.close();if(congestionEnabled_)senderRecovery_.close();}if(predict_){predictions_.close();predictionFeedback_.close();}
     if(scheduled_){schedulerLog_.close();schedulerCandidates_.close();schedulerExecution_.close();}}
 void ActionExecution::PublishState(const SenderStateEstimate& state){if(!predict_)return;std::lock_guard lock(mutex_);state_=state;}
 void ActionExecution::Feedback(std::span<const uint8_t> bytes){
@@ -131,9 +189,16 @@ void ActionExecution::Feedback(std::span<const uint8_t> bytes){
     net::RnvpHeaderV1 h{};
     if(net::DecodeRnvpHeaderV1(bytes.data(),bytes.size(),h)&&h.headerSize+h.payloadSize==bytes.size()&&h.packetType==static_cast<uint8_t>(net::PacketType::TransportFeedback)){
         net::TransportFeedbackPayload f;if(net::DecodeTransportFeedbackPayload(bytes.data()+h.headerSize,h.payloadSize,f))for(auto e:f.entries){
-            const auto seq=uint64_t(f.baseSequence)+e.sequenceDelta;if(seq<=lastSequence_)continue;
+            const auto seq=uint64_t(f.baseSequence)+e.sequenceDelta;
+            if(congestionEnabled_&&validateFeedback_){
+                const auto r=sentHistory_.Observe(h.streamId,static_cast<uint32_t>(seq),feedbackUs_,e.flags);
+                if(h.streamId==stream_)congestion_.Touch(feedbackUs_);
+                if(r.sample>=0)congestion_.Sample(r.sample!=0);
+                feedbackEvidence_<<feedbackUs_<<','<<feedbackId_<<','<<h.streamId<<','<<static_cast<uint32_t>(seq)<<','<<unsigned(e.flags)<<','<<r.sent<<','<<r.pending<<','<<r.sample<<','<<r.reason<<'\n';
+            }
+            if(seq<=lastSequence_)continue;
             if(!(e.flags&(net::TransportFeedbackFlag_Missing|net::TransportFeedbackFlag_Received)))continue;
-            const bool missing=(e.flags&net::TransportFeedbackFlag_Missing)!=0;loss_=.95*loss_+.05*missing;burst_=.95*burst_+.05*(missing&&lastMissing_);lastMissing_=missing;lastSequence_=seq;
+            const bool missing=(e.flags&net::TransportFeedbackFlag_Missing)!=0;if(congestionEnabled_&&!validateFeedback_)congestion_.Observe(feedbackUs_,missing);loss_=.95*loss_+.05*missing;burst_=.95*burst_+.05*(missing&&lastMissing_);lastMissing_=missing;lastSequence_=seq;
         }
     }predictionFeedback_<<feedbackId_<<','<<feedbackUs_<<','<<Hex(bytes)<<','<<loss_<<','<<burst_<<','<<lastSequence_<<'\n';
 }
@@ -156,15 +221,45 @@ void ActionExecution::Predict(const DecisionSnapshot& s,const std::vector<Action
     }
 }
 ActionExecution::~ActionExecution(){StopScheduler();}
+void ActionExecution::FlightEvent(uint64_t now,const char* event,const FlightAuthorization& e,const char* detail,uint64_t wireEvent,int chunk,const char* kind){
+    flightLog_<<now<<','<<event<<','<<e.frame.id<<','<<e.frame.stream<<','<<e.frame.generation<<','<<e.frame.capture<<','<<e.offeredDecision<<','<<e.group<<','<<e.original.Remaining(e.frame.bytes,e.group)<<','<<flight_.Size()<<','<<detail<<','<<wireEvent<<','<<chunk<<','<<kind<<'\n';
+}
+void ActionExecution::PruneFlight(uint64_t now){if(flightRetention_)flight_.Prune(now,stream_,generation_,[&](const auto& e,const char* reason){FlightEvent(now,"release",e,reason);});}
 void ActionExecution::Queue(uint32_t id,uint32_t stream,uint64_t capture,std::vector<uint8_t> payload,bool idr,bool dropped){
     std::lock_guard lock(mutex_);const auto now=MonotonicUs();
-    if(stream_!=stream){stream_=stream;frames_.clear();++generation_;}
-    if(idr){++generation_;lastIdr_=id;}
+    if(stream_!=stream){stream_=stream;sentHistory_.Reset(stream);frames_.clear();retiring_.clear();transitionUntil_=0;committedGeneration_=0;++generation_;}
+    if(idr){
+        if(transitionEnabled_){
+            retiring_.clear();uint64_t remaining=0,oldDeadline=UINT64_MAX;
+            for(const auto& [fid,e]:frames_)if(e.frame.offered&&e.frame.generation==generation_){
+                const auto total=ActionDataIp(e.frame.bytes)+ActionParityIp(e.frame.bytes,e.group);
+                if(!conditionalTransition_||(e.originalSentIp&&total>e.originalSentIp)){
+                    retiring_[fid]=e;remaining+=total>e.originalSentIp?total-e.originalSentIp:0;oldDeadline=std::min(oldDeadline,e.frame.capture+200000);
+                }
+            }
+            transitionUntil_=now+40000;
+            if(conditionalTransition_){
+                const auto pace=network_->GetPacingStats();const auto queueIp=pace.queuedPayloadBytes+28ull*pace.queuedPackets;
+                const auto idrIp=ActionDataIp(payload.size())+ActionParityIp(payload.size(),2);
+                const auto a=AdmitTransition(now,remaining,queueIp,oldDeadline,capture+200000,idrIp,!dropped&&!payload.empty());
+                transitionAdmission_<<now<<','<<generation_+1<<','<<id<<','<<remaining<<','<<queueIp<<','<<oldDeadline<<','<<capture+200000<<','<<idrIp<<','<<(!dropped&&!payload.empty())<<','<<a.estimateUs<<','<<a.allowed<<','<<a.reason<<',';
+                for(const auto& [fid,e]:retiring_)transitionAdmission_<<fid<<';';transitionAdmission_<<'\n';
+                if(!a.allowed){retiring_.clear();transitionUntil_=now;}
+            }
+        }
+        ++generation_;lastIdr_=id;
+        if(transitionEnabled_)transitionLog_<<now<<",idr_encoded,"<<generation_<<','<<id<<','<<transitionUntil_<<','<<retiring_.size()<<'\n';
+    }
     const auto requested=refresh_.PendingFrame();
     if(refresh_.Output(idr,id))events_<<now<<",idr_output,"<<id<<','<<generation_<<",0,"<<requested<<'\n';
     Entry e;e.frame={id,stream,generation_,capture,payload.size(),idr,false};
     if(!dropped)e.payload=std::make_shared<const std::vector<uint8_t>>(std::move(payload));
-    frames_[id]=std::move(e);while(frames_.size()>4)frames_.erase(frames_.begin());
+    PruneFlight(now);
+    if(flightRetention_)if(auto* reused=flight_.Find(id)){FlightEvent(now,"release",*reused,"frame_id_reused");flight_.Erase(id);}
+    frames_[id]=std::move(e);while(frames_.size()>4){
+        if(flightRetention_){const auto& oldest=frames_.begin()->second;const auto* status=flight_.Retain(oldest,now,stream_,generation_);FlightEvent(now,"evict_candidate",oldest,status);}
+        frames_.erase(frames_.begin());
+    }
     // Sender generation changes on actual output, even for a deliberately omitted AU.
     events_<<now<<",defer,"<<id<<','<<generation_<<",0,0\n";
 }
@@ -188,14 +283,26 @@ void ActionExecution::CheckScheduler(){std::lock_guard lock(mutex_);if(!schedule
 void ActionExecution::Tick(uint64_t tick,uint64_t due,uint64_t skipped){
     const auto started=MonotonicUs();std::vector<SchedulerCandidate> cs;cs.reserve(22);
     SenderStateEstimate state;uint64_t feedback=0,feedbackUs=0,snapshot=0;uint32_t lastIdr=0;double loss=0,burst=0;
-    const auto pace=network_->GetPacingStats();
+    auto pace=network_->GetPacingStats();
+    if(congestionEnabled_){
+        std::lock_guard lock(mutex_);const auto now=MonotonicUs();
+        if(validateFeedback_)sentHistory_.Expire(now,[&](uint32_t seq,const SentFeedbackHistory::Result& r){
+            congestion_.Sample(true);feedbackEvidence_<<now<<','<<feedbackId_<<','<<stream_<<','<<seq<<",0,"<<r.sent<<','<<r.pending<<",1,"<<r.reason<<'\n';});
+        const auto step=congestion_.Update(now,pace.queuedPayloadBytes);
+        if(step.initialized||step.updated)senderRecovery_<<now<<','<<(step.initialized?"initialize":"update")<<','<<step.before<<','<<step.after<<','<<step.lastPressure<<','<<step.lastRateChange<<','<<step.reviewBefore<<','<<step.reviewAfter<<','<<step.loss<<','<<step.silence<<','<<step.floorQueueOnly<<','<<step.preservedReview<<'\n';
+        if(step.updated){
+            if(step.after!=step.before){network_->SetPacketSpacingRateBps(step.after);network_->SetPacingTargetBitrateKbps(step.after/1000);encoderRate_=step.encoder;}
+            senderControl_<<now<<','<<feedbackId_<<','<<feedbackUs_<<','<<pace.queuedPayloadBytes<<','<<step.samples<<','<<step.missing<<','<<step.lastFeedback<<','<<step.queueUs<<','<<step.before<<','<<step.after<<','<<step.encoder<<','<<step.reason<<'\n';
+        }
+        pace=network_->GetPacingStats();
+    }
     {
-        std::lock_guard lock(mutex_);snapshot=MonotonicUs();state=state_;feedback=feedbackId_;feedbackUs=feedbackUs_;lastIdr=lastIdr_;loss=loss_;burst=burst_;
+        std::lock_guard lock(mutex_);snapshot=MonotonicUs();PruneFlight(snapshot);state=state_;feedback=feedbackId_;feedbackUs=feedbackUs_;lastIdr=lastIdr_;loss=loss_;burst=burst_;
         DecisionSnapshot global;global.now=snapshot;global.generation=generation_;global.remainingIp=budget_.RemainingUplinkBytes();
         global.refreshWanted=refresh_.Wanted();global.refreshPending=refresh_.Pending()||refreshPermit_!=0;global.lastRefresh=refresh_.Last();
-        const auto base=ActionCandidates(global);SchedulerCandidate defer;defer.snapshot=global;defer.action=base[0];cs.push_back(defer);
+        const auto base=Plans(global);SchedulerCandidate defer;defer.snapshot=global;defer.action=base[0];cs.push_back(defer);
         for(const auto& [id,e]:frames_){auto s=global;s.hasFrame=true;s.frame=e.frame;s.repairRequests=e.repairs;s.missing=e.pendingMissing;
-            auto plans=ActionCandidates(s);
+            auto plans=Plans(s);
             for(size_t i=1;i<=5;++i){SchedulerCandidate c;c.snapshot=s;c.local=i;c.action=plans[i];
                 if(!e.payload&&i<=4){c.action.eligible=false;c.action.reason="diagnostic_omission";}
                 cs.push_back(std::move(c));}
@@ -226,7 +333,7 @@ void ActionExecution::Tick(uint64_t tick,uint64_t due,uint64_t skipped){
         auto it=frames_.find(frame.id);fresh.hasFrame=it!=frames_.end();
         if(fresh.hasFrame){fresh.frame=it->second.frame;fresh.repairRequests=it->second.repairs;}
         // Keep exactly the received missing request evaluated at this tick; never replace with future information.
-        const auto plans=ActionCandidates(fresh);
+        const auto plans=Plans(fresh);
         if(!plans[actual].eligible){validation=plans[actual].reason;actual=0;}
         // Lock acquisition can consume the remaining budget after inference finished.
         // Never execute a prediction winner whose computation has already expired.

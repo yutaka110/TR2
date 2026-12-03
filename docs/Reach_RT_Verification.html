@@ -24,6 +24,7 @@ iframe{display:block;width:calc(100% - 32px);height:calc(100vh - 240px);min-heig
 <button type="button" role="tab" id="tab-comparison" data-page="comparison" aria-controls="report-panel" aria-selected="true">G4-04 比較<span>厳密解・情報の寄与</span></button>
 <button type="button" role="tab" id="tab-scheduler" data-page="scheduler" aria-controls="report-panel" aria-selected="false" tabindex="-1">G4-03 選択<span>周期・打切り・代替処理</span></button>
 <button type="button" role="tab" id="tab-prediction" data-page="prediction" aria-controls="report-panel" aria-selected="false" tabindex="-1">G4-02 予測<span>予測誤差・校正</span></button>
+<button type="button" role="tab" id="tab-motion" data-page="motion" aria-controls="report-panel" aria-selected="false" tabindex="-1">ロボット動作<span>軌跡・停止・再始動の再生</span></button>
 </nav>
 <div class="context"><p id="description" aria-live="polite"></p><a id="standalone" target="_blank" rel="noopener">この結果を別タブで開く ↗</a></div>
 <section id="report-panel" role="tabpanel" aria-labelledby="tab-comparison"><iframe id="report" title="G4-04 厳密解との比較・アブレーション"></iframe></section>
@@ -34,7 +35,8 @@ iframe{display:block;width:calc(100% - 32px);height:calc(100vh - 240px);min-heig
 const pages={
  comparison:{url:'../artifacts/reach_g4_comparison_20260925/verification/final_01/index.html',title:'G4-04 厳密解との比較・アブレーション',description:'改善・悪化・無効果の条件を比較。各条件1試行の探索結果で、統計的優位性は未認定です。'},
  scheduler:{url:'../artifacts/reach_g4_scheduler_20260925/verification/final_01/index.html',title:'G4-03 ReachSchedulerと代替処理',description:'20 ms周期の選択、計算打切り、範囲外での代替処理を確認した当時の記録です。'},
- prediction:{url:'../artifacts/reach_g4_prediction_20260924/verification/final_01/index.html',title:'G4-02 到着・作業価値の予測と校正',description:'候補の予測と実測誤差を比較。今回の校正では誤差改善が確認できなかった結果も表示します。'}
+ prediction:{url:'../artifacts/reach_g4_prediction_20260924/verification/final_01/index.html',title:'G4-02 到着・作業価値の予測と校正',description:'候補の予測と実測誤差を比較。今回の校正では誤差改善が確認できなかった結果も表示します。'},
+ motion:{url:'Reach_RT_Motion_Replay.html',title:'ロボット動作リプレイ',description:'保存済みのT2試行を再生。鳥瞰図の停止・再始動地点から、受信画像と指令の判定を確認できます。'}
 };
 const buttons=[...document.querySelectorAll('[role="tab"]')],frame=document.getElementById('report'),panel=document.getElementById('report-panel');
 function selectPage(key){

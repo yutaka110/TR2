@@ -63,8 +63,86 @@ std::string ReadFile(const std::filesystem::path& path, uint64_t maxBytes) {
     return result;
 }
 FoundationConfig FoundationConfig::Parse(const std::string& text) {
-    const auto root=ParseJson(text);
+    auto root=ParseJson(text);
     const auto stage=root.At("stage").StringValue();
+    FoundationConfig config;
+    // The common comparison foundation is opt-in and identical in future OFF/ON arms.
+    if(root.ObjectValue().count("receiver_comparison")){
+        if(stage=="foundation")throw std::runtime_error("receiver comparison requires video stage");
+        const auto& v=root.At("receiver_comparison");Keys(v,{"common_v1"});
+        const auto* enabled=std::get_if<bool>(&v.At("common_v1").value);
+        if(!enabled)throw std::runtime_error("common_v1 must be boolean");
+        config.receiverCommonConfigured=true;config.receiverComparisonCommon=*enabled;
+        std::get<Json::Object>(root.value).erase("receiver_comparison");
+    }
+    // Validate the optional block independently, then validate all original keys.
+    if(root.ObjectValue().count("receiver_recovery")){
+        if(stage=="foundation")throw std::runtime_error("receiver recovery requires video stage");
+        auto recovery=root.At("receiver_recovery");
+        if(recovery.ObjectValue().count("delta_passive_completion")){
+            const auto* enabled=std::get_if<bool>(&recovery.At("delta_passive_completion").value);
+            if(!enabled)throw std::runtime_error("delta_passive_completion must be boolean");
+            if(!config.receiverComparisonCommon)throw std::runtime_error("explicit delta OFF/ON requires receiver_comparison.common_v1=true");
+            config.receiverDeltaConfigured=true;config.deltaPassiveCompletion=*enabled;
+            std::get<Json::Object>(recovery.value).erase("delta_passive_completion");
+        }
+        if(recovery.ObjectValue().count("require_capture_for_missing_ack")){
+            const auto* required=std::get_if<bool>(&recovery.At("require_capture_for_missing_ack").value);
+            if(!required)throw std::runtime_error("require_capture_for_missing_ack must be boolean");
+            config.receiverCaptureRequiredConfigured=true;config.receiverRequireCapture=*required;
+            std::get<Json::Object>(recovery.value).erase("require_capture_for_missing_ack");
+        }
+        config.receiverGapConfigured=recovery.ObjectValue().count("decode_gap_wait_us")!=0;
+        if(config.receiverGapConfigured){
+            Keys(recovery,{"idr_passive_completion","decode_gap_wait_us"});
+            config.receiverGapWaitUs=static_cast<uint64_t>(Number(recovery,"decode_gap_wait_us",20000,80000,true));
+            if(config.receiverGapWaitUs!=20000&&config.receiverGapWaitUs!=80000)throw std::runtime_error("decode gap comparison must be 20000 or 80000 us");
+        }else Keys(recovery,{"idr_passive_completion"});
+        const auto* enabled=std::get_if<bool>(&recovery.At("idr_passive_completion").value);
+        if(!enabled)throw std::runtime_error("idr_passive_completion must be boolean");
+        config.receiverRecoveryConfigured=true;config.idrPassiveCompletion=*enabled;
+        std::get<Json::Object>(root.value).erase("receiver_recovery");
+    }
+    if(root.ObjectValue().count("sender_pacing")){
+        if(stage!="command_udp"||!root.ObjectValue().count("baseline"))throw std::runtime_error("sender pacing requires budgeted baseline/action sender");
+        const auto& pacing=root.At("sender_pacing");Keys(pacing,{"packet_spacing_rate_bps"});
+        const auto rate=static_cast<uint32_t>(Number(pacing,"packet_spacing_rate_bps",0,10000000,true));
+        if(rate&&rate<100000)throw std::runtime_error("packet spacing rate must be zero or 100000..10000000");
+        config.senderSpacingConfigured=true;config.senderSpacingRateBps=rate;
+        std::get<Json::Object>(root.value).erase("sender_pacing");
+    }
+    if(root.ObjectValue().count("sender_control")){
+        const auto& v=root.At("sender_control");
+        if(v.ObjectValue().count("validate_feedback")||v.ObjectValue().count("conditional_transition")){
+            Keys(v,{"congestion_control","idr_transition_guard","validate_feedback","conditional_transition"});
+            const auto* verified=std::get_if<bool>(&v.At("validate_feedback").value);
+            const auto* conditional=std::get_if<bool>(&v.At("conditional_transition").value);
+            if(!verified||!conditional)throw std::runtime_error("sender evidence flags must be boolean");
+            config.senderEvidenceConfigured=true;config.senderValidateFeedback=*verified;config.senderConditionalTransition=*conditional;
+        }else Keys(v,{"congestion_control","idr_transition_guard"});
+        const auto* a=std::get_if<bool>(&v.At("congestion_control").value);
+        const auto* b=std::get_if<bool>(&v.At("idr_transition_guard").value);
+        if(!a||!b)throw std::runtime_error("sender control flags must be boolean");
+        if(stage!="command_udp"||!root.ObjectValue().count("baseline")||root.At("baseline").At("mode").StringValue()!="G4-04"||config.senderSpacingRateBps<1000000)
+            throw std::runtime_error("sender control requires G4-04 and spacing >=1 Mbps");
+        config.senderControlConfigured=true;config.senderCongestion=*a;config.senderTransition=*b;
+        if((config.senderValidateFeedback&&!*a)||(config.senderConditionalTransition&&!*b))throw std::runtime_error("evidence option requires corresponding control");
+        std::get<Json::Object>(root.value).erase("sender_control");
+    }
+    if(root.ObjectValue().count("sender_recovery")){
+        const auto& v=root.At("sender_recovery");Keys(v,{"floor_recheck"});
+        const auto* flag=std::get_if<bool>(&v.At("floor_recheck").value);
+        if(!flag||!config.senderCongestion||!config.senderValidateFeedback)throw std::runtime_error("sender recovery requires boolean flag, congestion control and verified feedback");
+        config.senderRecoveryConfigured=true;config.senderFloorRecheck=*flag;
+        std::get<Json::Object>(root.value).erase("sender_recovery");
+    }
+    if(root.ObjectValue().count("sender_lifetime")){
+        const auto& v=root.At("sender_lifetime");Keys(v,{"retain_inflight"});
+        const auto* flag=std::get_if<bool>(&v.At("retain_inflight").value);
+        if(!flag||!config.senderControlConfigured)throw std::runtime_error("sender lifetime requires boolean flag and paced G4-04 sender control");
+        config.senderLifetimeConfigured=true;config.senderRetainInflight=*flag;
+        std::get<Json::Object>(root.value).erase("sender_lifetime");
+    }
     const bool bounded=root.ObjectValue().count("link_model")!=0;
     const bool budgeted=root.ObjectValue().count("ip_budget")!=0;
     const bool stateFeedback=root.ObjectValue().count("state_feedback")!=0;
@@ -86,7 +164,6 @@ FoundationConfig FoundationConfig::Parse(const std::string& text) {
     else Keys(root,{"schema_version","stage","task","seed","duration_s","tick_rates_hz","max_catchup_steps"});
     if(Number(root,"schema_version",1,1,true)!=1) throw std::runtime_error("unsupported schema");
     if(stage!="foundation"&&stage!="robot_video"&&stage!="visual_control"&&stage!="command_udp") throw std::runtime_error("unsupported research stage");
-    FoundationConfig config;
     config.boundedLink=bounded;
     config.budgeted=budgeted;
     config.stateFeedback=stateFeedback;
@@ -154,6 +231,7 @@ FoundationConfig FoundationConfig::Parse(const std::string& text) {
     if(stage!="foundation"&&(config.physicsHz!=100||config.cameraHz!=30||config.controlHz!=20||config.durationUs>60000000))
         throw std::runtime_error("robot_video requires 100/30/20 Hz and duration <= 60s");
     config.raw=text;
+    if(config.senderControlConfigured&&config.senderSpacingRateBps>std::min(config.ipBudget.total.rateBps,config.ipBudget.up.rateBps))throw std::runtime_error("sender control maximum exceeds common budget rate");
     return config;
 }
 FoundationConfig FoundationConfig::Load(const std::filesystem::path& path) { return Parse(ReadFile(path,4194304)); }
@@ -180,6 +258,19 @@ std::string FoundationConfig::EffectiveJson() const {
         out<<'}';
     }
     if(stateFeedback)out<<",\"state_feedback\":true";
+    if(receiverCommonConfigured||receiverComparisonCommon)out<<",\"receiver_comparison\":{\"common_v1\":"<<(receiverComparisonCommon?"true":"false")<<"}";
+    if(receiverRecoveryConfigured||idrPassiveCompletion||receiverGapConfigured||receiverCaptureRequiredConfigured||receiverDeltaConfigured||deltaPassiveCompletion){
+        out<<",\"receiver_recovery\":{\"idr_passive_completion\":"<<(idrPassiveCompletion?"true":"false");
+        if(receiverGapConfigured)out<<",\"decode_gap_wait_us\":"<<receiverGapWaitUs;
+        if(receiverDeltaConfigured||deltaPassiveCompletion)out<<",\"delta_passive_completion\":"<<(deltaPassiveCompletion?"true":"false");
+        if(receiverCaptureRequiredConfigured)out<<",\"require_capture_for_missing_ack\":"<<(receiverRequireCapture?"true":"false");
+        out<<'}';
+    }
+    if(senderSpacingConfigured)out<<",\"sender_pacing\":{\"packet_spacing_rate_bps\":"<<senderSpacingRateBps<<'}';
+    if(senderControlConfigured){out<<",\"sender_control\":{\"congestion_control\":"<<(senderCongestion?"true":"false")<<",\"idr_transition_guard\":"<<(senderTransition?"true":"false");
+        if(senderEvidenceConfigured)out<<",\"validate_feedback\":"<<(senderValidateFeedback?"true":"false")<<",\"conditional_transition\":"<<(senderConditionalTransition?"true":"false");out<<'}';}
+    if(senderRecoveryConfigured)out<<",\"sender_recovery\":{\"floor_recheck\":"<<(senderFloorRecheck?"true":"false")<<'}';
+    if(senderLifetimeConfigured)out<<",\"sender_lifetime\":{\"retain_inflight\":"<<(senderRetainInflight?"true":"false")<<'}';
     if(!baseline.empty())out<<",\"baseline\":{\"mode\":"<<JsonString(baseline)<<",\"lambda\":"<<baselineLambda<<'}';
     out << "}\n";
     return out.str();

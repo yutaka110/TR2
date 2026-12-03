@@ -91,6 +91,16 @@ namespace net {
         }
 
         const uint64_t ageUs = nowUs - frame.receiveTimeUs;
+        // A completed P picture may overtake an earlier fragmented AU. Wait
+        // only at a gap; contiguous pictures and random access never wait here.
+        const bool sameStream=hasLastReleasedFrame_&&frame.streamId==lastReleasedStreamId_;
+        const uint32_t expected=sameStream?lastReleasedFrameId_+1:1;
+        if(gapWaitUs_&&frame.codecType==CodecType::H264&&frame.frameId>expected&&ageUs<gapWaitUs_){
+            H264AccessUnitPayloadHeader header{};
+            const bool randomAccess=DecodeH264AccessUnitPayloadHeader(frame.data.data(),frame.data.size(),header)&&
+                (header.flags&H264AccessUnitFlag_DecoderSync)!=0;
+            if(!randomAccess)return false;
+        }
         const uint64_t targetDelayUs =
             static_cast<uint64_t>(targetDelayMs_) * 1000ull;
 

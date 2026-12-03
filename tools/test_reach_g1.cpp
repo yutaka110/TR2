@@ -21,6 +21,43 @@ int main(int argc,char** argv) {
         Require(config.physicsHz==100&&config.cameraHz==30&&config.controlHz==20,"initial rates");
         Require(reach::FoundationConfig::Parse(config.EffectiveJson()).durationUs==config.durationUs,"effective config roundtrip");
         auto feedbackConfig=reach::FoundationConfig::Load("config/reach_rt_g1_command.json");
+        Require(!feedbackConfig.idrPassiveCompletion&&!feedbackConfig.receiverRecoveryConfigured,"legacy receiver default changed");
+        for(bool hold:{false,true})for(bool passive:{false,true})for(uint32_t rate:{0u,3500000u}){
+            auto c=feedbackConfig;c.receiverCaptureRequiredConfigured=true;c.receiverRequireCapture=hold;c.idrPassiveCompletion=passive;
+            c.baseline="B1";c.boundedLink=true;c.budgeted=true;c.stateFeedback=true;c.senderSpacingConfigured=true;c.senderSpacingRateBps=rate;
+            auto p=reach::FoundationConfig::Parse(c.EffectiveJson());
+            Require(p.receiverCaptureRequiredConfigured&&p.receiverRequireCapture==hold&&p.idrPassiveCompletion==passive&&p.senderSpacingConfigured&&p.senderSpacingRateBps==rate,"independent hold/pacing roundtrip");
+        }
+        for(uint32_t rate:{1u,99999u,10000001u}){
+            auto c=feedbackConfig;c.baseline="B1";c.senderSpacingConfigured=true;c.senderSpacingRateBps=rate;
+            Reject([&](){reach::FoundationConfig::Parse(c.EffectiveJson());},"invalid spacing rate");
+        }
+        for(const std::string value:{"1","null","\"on\""}){
+            auto text=feedbackConfig.EffectiveJson();text.insert(1,"\"receiver_recovery\":{\"idr_passive_completion\":false,\"require_capture_for_missing_ack\":"+value+"},");
+            Reject([&](){reach::FoundationConfig::Parse(text);},"non-boolean hold accepted");
+        }
+        for(uint64_t gap:{20000ull,80000ull}){
+            auto c=feedbackConfig;c.receiverRecoveryConfigured=true;c.receiverGapConfigured=true;c.receiverGapWaitUs=gap;
+            auto parsed=reach::FoundationConfig::Parse(c.EffectiveJson());Require(parsed.receiverGapConfigured&&parsed.receiverGapWaitUs==gap,"gap comparison roundtrip");
+        }
+        for(uint64_t gap:{0ull,19999ull,20001ull,80001ull}){
+            auto c=feedbackConfig;c.receiverGapConfigured=true;c.receiverGapWaitUs=gap;
+            Reject([&](){reach::FoundationConfig::Parse(c.EffectiveJson());},"undeclared gap accepted");
+        }
+        for(bool enabled:{false,true}){
+            auto c=feedbackConfig;c.receiverRecoveryConfigured=true;c.idrPassiveCompletion=enabled;
+            const auto roundtrip=reach::FoundationConfig::Parse(c.EffectiveJson());
+            Require(roundtrip.receiverRecoveryConfigured&&roundtrip.idrPassiveCompletion==enabled,"explicit receiver roundtrip");
+        }
+        for(const std::string value:{"1","\"on\"","null","{}"}){
+            auto text=feedbackConfig.EffectiveJson();text.insert(1,"\"receiver_recovery\":{\"idr_passive_completion\":"+value+"},");
+            Reject([&](){reach::FoundationConfig::Parse(text);},"non-boolean receiver option accepted");
+        }
+        for(const std::string block:{"{}","{\"idr_passive_completion\":true,\"window_us\":300000}"}){
+            auto text=feedbackConfig.EffectiveJson();text.insert(1,"\"receiver_recovery\":"+block+",");
+            Reject([&](){reach::FoundationConfig::Parse(text);},"unknown/missing receiver option accepted");
+        }
+        {auto c=config;c.receiverRecoveryConfigured=true;Reject([&](){reach::FoundationConfig::Parse(c.EffectiveJson());},"foundation accepted receiver setting");}
         feedbackConfig.boundedLink=true;feedbackConfig.budgeted=true;feedbackConfig.stateFeedback=true;
         Require(reach::FoundationConfig::Parse(feedbackConfig.EffectiveJson()).stateFeedback,"state feedback config roundtrip");
         auto stateText=feedbackConfig.EffectiveJson();

@@ -5,6 +5,8 @@
 #include "ReachPrediction.h"
 #include "ReachScheduler.h"
 #include "ReachStateProtocol.h"
+#include "ReachSenderControl.h"
+#include "ReachFlightMetadata.h"
 #include "../network/NetworkManager.h"
 #include <map>
 #include <set>
@@ -13,7 +15,7 @@
 namespace reach {
 // Opt-in G4-01/02 wiring and G4-03 periodic, bounded experimental scheduler.
 class ActionExecution {
-    struct Entry {ActionFrame frame;uint64_t offeredDecision=0,repairDecision=0;uint16_t group=0;uint32_t repairs=0;std::set<uint16_t> missing;
+    struct Entry : FlightAuthorization {uint64_t repairDecision=0;uint32_t repairs=0;uint64_t originalSentIp=0;std::set<uint16_t> missing;
         std::shared_ptr<const std::vector<uint8_t>> payload;std::vector<uint16_t> pendingMissing;};
     std::mutex mutex_;std::map<uint32_t,Entry> frames_;RefreshArbiter refresh_;
     uint64_t generation_=0,decision_=0;uint32_t stream_=0;BudgetTransport& budget_;
@@ -27,11 +29,21 @@ class ActionExecution {
     BufferedLog schedulerLog_,schedulerCandidates_,schedulerExecution_;
     uint64_t refreshPermit_=0,refreshPermitUs_=0;
     SchedulerOptions schedulerOptions_;
+    bool congestionEnabled_=false,transitionEnabled_=false,validateFeedback_=false,conditionalTransition_=false;
+    SentFeedbackHistory sentHistory_;BufferedLog feedbackEvidence_,sentEvidence_,transitionAdmission_;
+    SenderCongestion congestion_{3500000};std::atomic<uint32_t> encoderRate_{1500000};
+    std::map<uint32_t,Entry> retiring_;uint64_t transitionUntil_=0,committedGeneration_=0;
+    BufferedLog senderControl_,transitionLog_,senderRecovery_;
+    bool flightRetention_=false;FlightMetadata flight_;BufferedLog flightLog_;
+    void FlightEvent(uint64_t,const char*,const FlightAuthorization&,const char*,uint64_t wireEvent=0,int chunk=-1,const char* kind="");
+    void PruneFlight(uint64_t);
+    std::vector<ActionTicket> Plans(const DecisionSnapshot&)const;
     void Tick(uint64_t,uint64_t,uint64_t);
     void Predict(const DecisionSnapshot&,const std::vector<ActionTicket>&,uint64_t,uint32_t);
     uint64_t Record(const DecisionSnapshot&,const std::vector<ActionTicket>&,size_t,uint32_t);
 public:
-    ActionExecution(BudgetTransport&,const std::filesystem::path&,NetworkManager* =nullptr,int task=0,bool scheduled=false,bool comparison=false,double lambda=.1);
+    ActionExecution(BudgetTransport&,const std::filesystem::path&,NetworkManager* =nullptr,int task=0,bool scheduled=false,bool comparison=false,double lambda=.1,bool congestion=false,bool transition=false,uint32_t maximum=3500000,bool validateFeedback=false,bool conditionalTransition=false,bool floorRecheck=false,bool flightRetention=false);
+    uint32_t EncoderRate()const{return encoderRate_.load();}
     ~ActionExecution();
     bool Scheduled()const{return scheduled_;}
     void Queue(uint32_t,uint32_t,uint64_t,std::vector<uint8_t>,bool,bool);

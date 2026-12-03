@@ -11,7 +11,7 @@ namespace {
 constexpr std::string_view States[]={"OBSERVE","APPROACH","ALIGN","HOLD"};
 constexpr std::string_view Reasons[]={"no_image","image_feedback","identity_unmatched","invalid_metadata","out_of_order","invalid_pixels",
     "stale_at_receive","nonfinite_pose","ambiguous_markers","ambiguous_pose","pattern_mismatch","pose_rejected","marker_too_small",
-    "marker_missing","pose_jump","clock_reversed","invalid_observation","observation_expired","uncertainty_stop","wall_margin_stop","ok","pose_history_inconsistent"};
+    "marker_missing","pose_jump","clock_reversed","invalid_observation","observation_expired","uncertainty_stop","wall_margin_stop","ok","pose_history_inconsistent","pose_reacquiring"};
 template<size_t N> uint16_t Code(const std::string& text,const std::string_view (&values)[N]){
     for(uint16_t i=0;i<N;++i)if(text==values[i])return i;throw std::runtime_error("unknown command enum");
 }

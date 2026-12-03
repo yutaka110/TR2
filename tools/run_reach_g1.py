@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from reach_execution_context import read_context, validate_stage
 
 
 def digest(path: Path) -> str:
@@ -40,6 +41,18 @@ def main() -> int:
     parser.add_argument("--duration", type=float, help="Override observation interval in seconds")
     parser.add_argument("--task", choices=["T1", "T2"])
     parser.add_argument("--encoder", choices=["auto", "software"], default="auto")
+    parser.add_argument("--idr-passive-completion", choices=["off", "on"], help="Explicit receiver comparison; omitted retains OFF, same 190 ms recovery window")
+    parser.add_argument("--decode-gap-wait-us",type=int,choices=[20000,80000],help="Explicit gap comparison; requires --idr-passive-completion")
+    parser.add_argument('--require-capture-for-missing-ack',choices=['off','on'])
+    parser.add_argument('--packet-spacing-rate-bps',type=int,help='Independent fixed IP packet spacing; 0 preserves burst pacing')
+    parser.add_argument("--sender-congestion",choices=["off","on"])
+    parser.add_argument("--idr-transition-guard",choices=["off","on"])
+    parser.add_argument("--validate-feedback",choices=["off","on"])
+    parser.add_argument("--conditional-transition",choices=["off","on"])
+    parser.add_argument("--floor-recheck",choices=["off","on"])
+    parser.add_argument("--receiver-common",choices=["off","on"])
+    parser.add_argument("--delta-passive-completion",choices=["off","on"],help="Explicit delta comparison; requires receiver-common on")
+    parser.add_argument("--retain-inflight",choices=["off","on"])
     parser.add_argument("--initial-y", type=float, default=0)
     parser.add_argument("--initial-yaw", type=float, default=0)
     parser.add_argument("--diagnostic-drop-frame", type=int, default=0, help="Omit one complete AU before UDP; validation only")
@@ -63,9 +76,53 @@ def main() -> int:
         parser.error("Build Release with OutputName=reach_g1_20260921 first")
     invocation = root / "runs" / args.name
     invocation.mkdir(parents=True, exist_ok=False)
+    try:
+        execution_context=read_context()
+    except OSError as error:
+        execution_context={'version':'desktop_media_v1','query_error':error.winerror or -1,'video_supported':False}
+    write_json(invocation/'execution_context.json',execution_context)
+    try:
+        validate_stage(args.stage,execution_context)
+    except ValueError as error:
+        write_json(invocation/'preflight_failure.json',{'status':'not_started','reason':str(error),'stage':args.stage,'process_created':False})
+        print(json.dumps({'invocation':str(invocation),'status':'not_started','reason':str(error)},ensure_ascii=False))
+        return 2
     config_name = {"foundation": "reach_rt_g1_foundation.json", "robot_video": "reach_rt_g1_robot.json", "visual_control": "reach_rt_g1_visual.json", "command_udp": "reach_rt_g1_command.json"}[args.stage]
     config = json.loads((repo / "config" / config_name).read_text(encoding="utf-8"))
     config["stage"] = args.stage
+    if args.idr_passive_completion is not None:
+        if args.stage == "foundation":parser.error("IDR passive completion requires video stage")
+        config["receiver_recovery"]={"idr_passive_completion":args.idr_passive_completion=="on"}
+    if args.decode_gap_wait_us is not None:
+        if args.idr_passive_completion is None:parser.error("gap comparison requires explicit passive setting")
+        config["receiver_recovery"]["decode_gap_wait_us"]=args.decode_gap_wait_us
+    if args.require_capture_for_missing_ack is not None:
+        if args.idr_passive_completion is None:parser.error('capture-required comparison requires explicit passive setting')
+        config['receiver_recovery']['require_capture_for_missing_ack']=args.require_capture_for_missing_ack=='on'
+    if args.packet_spacing_rate_bps is not None:
+        rate=args.packet_spacing_rate_bps
+        if args.stage!='command_udp' or not args.baseline or (rate!=0 and not 100000<=rate<=10000000):parser.error('spacing requires budgeted baseline and rate 0 or 100000..10000000')
+        config['sender_pacing']={'packet_spacing_rate_bps':rate}
+    if args.sender_congestion is not None or args.idr_transition_guard is not None:
+        if args.baseline!="G4-04" or (args.packet_spacing_rate_bps or 0)<1000000:parser.error("sender control requires G4-04 and pacing >=1 Mbps")
+        config["sender_control"]={"congestion_control":args.sender_congestion=="on","idr_transition_guard":args.idr_transition_guard=="on"}
+    if args.validate_feedback is not None or args.conditional_transition is not None:
+        if "sender_control" not in config:parser.error("evidence requires sender control")
+        if args.validate_feedback=="on" and args.sender_congestion!="on":parser.error("validation requires congestion control")
+        if args.conditional_transition=="on" and args.idr_transition_guard!="on":parser.error("conditional transition requires guard")
+        config["sender_control"].update(validate_feedback=args.validate_feedback=="on",conditional_transition=args.conditional_transition=="on")
+    if args.floor_recheck is not None:
+        if args.sender_congestion!="on" or args.validate_feedback!="on":parser.error("floor recheck requires congestion and verified feedback")
+        config['sender_recovery']={'floor_recheck':args.floor_recheck=='on'}
+    if args.receiver_common is not None:
+        if args.stage=='foundation':parser.error('receiver common requires video stage')
+        config['receiver_comparison']={'common_v1':args.receiver_common=='on'}
+    if args.retain_inflight is not None:
+        if 'sender_control' not in config:parser.error('retain inflight requires paced G4-04 sender control')
+        config['sender_lifetime']={'retain_inflight':args.retain_inflight=='on'}
+    if args.delta_passive_completion is not None:
+        if args.stage=='foundation' or args.receiver_common!='on':parser.error('explicit delta OFF/ON requires video stage and receiver-common on')
+        config.setdefault('receiver_recovery',{'idr_passive_completion':False})['delta_passive_completion']=args.delta_passive_completion=='on'
     if args.stage == "command_udp":
         config["command_link"]["scenario"] = args.command_scenario
     elif args.command_scenario != "normal":
@@ -148,7 +205,7 @@ def main() -> int:
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 saved.write_bytes(path.read_bytes())
     write_json(invocation / "source_hashes.json", source_hashes)
-    manifest = {"started_at": datetime.now().astimezone().isoformat(), "arguments": {k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
+    manifest = {"started_at": datetime.now().astimezone().isoformat(), "execution_context": execution_context, "arguments": {k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
                 "exogenous_trace": trace_metadata,
                 "executable_sha256": digest(exe), "launcher_sha256": digest(Path(__file__)),
                 "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),

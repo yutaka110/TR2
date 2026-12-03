@@ -3,6 +3,7 @@
 #include "ReachRobotWorld.h"
 #include "ReachVisualControl.h"
 #include "ReachStateProtocol.h"
+#include "ReachLivePipeline.h"
 #include <memory>
 
 namespace reach {
@@ -12,6 +13,8 @@ struct RobotVideoView {
     uint32_t frameId=0,streamId=0;
     uint32_t lastDecodedFrameId=0;
     double ageMs=0;
+    uint64_t displayedCaptureUs=0,snapshotUs=0;
+    LivePipelineView pipeline;
     std::vector<uint8_t> bgra;
     VisualObservation observation;
     uint64_t recognized=0,rejected=0;

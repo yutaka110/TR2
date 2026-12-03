@@ -1,3 +1,4 @@
+#include "DiagnosticJournal.h"
 #include "NetworkVideoReceiver.h"
 
 #include "PacketProtocol.h"
@@ -163,17 +164,17 @@ void TraceH264Receive(
             << " payloadBytes=" << payloadBytes
             << " reason=" << (reason ? reason : "")
             << "\n";
-        OutputDebugStringA(debug.str().c_str());
+        if(!net::DiagnosticsDeferred())OutputDebugStringA(debug.str().c_str());
     }
 
     static std::mutex traceMutex;
-    static std::ofstream traceFile;
+    static net::DiagnosticFile traceFile;
     static bool traceFileInitAttempted = false;
 
     std::lock_guard<std::mutex> lock(traceMutex);
     if (!traceFileInitAttempted) {
         traceFileInitAttempted = true;
-        CreateDirectoryA("logs", nullptr);
+        if(!net::DiagnosticsDeferred())CreateDirectoryA("logs", nullptr);
 
         SYSTEMTIME localTime{};
         GetLocalTime(&localTime);

@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "design_id": "G4-05-20260926-v2-held",
+  "purpose": "Freeze confirmation choices before viewing held-out outcomes; no superiority claim at G4",
+  "proposal": "R = G4-04 joint, raw 200ms command-use proxy with IP cost; not long-horizon optimal control",
+  "primary_comparison": {"proposal": "joint", "control": "B1", "condition": "mixed_small_queue_T2", "endpoint": "paired probability of task success by 60s", "alternative": "R success probability greater than B1", "engineering_point_target": 0.1},
+  "confirmatory_family": {
+    "familywise_alpha": 0.05,
+    "method": "Bonferroni: each of three claims at alpha=0.05/3",
+    "claims": ["R>B1 success in mixed_small_queue_T2", "R-B1 success >= -0.02 in normal_T1", "R-B1 success >= -0.02 in normal_T2"],
+    "primary_test": "one-sided exact McNemar conditioned on discordant pairs",
+    "normal_noninferiority_test": "conservative sufficient rule: one-sided Clopper-Pearson upper for P(R fails,B1 succeeds) <= 0.02 at alpha=0.05/3",
+    "effect_interval": "paired p10-p01 using Bonferroni simultaneous marginal exact binomial limits; two-sided 95% descriptive interval and family-adjusted one-sided bound reported separately",
+    "no_optional_stopping": true
+  },
+  "repetition_rule": {
+    "pilot_pairs_per_condition": 10,
+    "pilot_conditions": ["normal_T1", "normal_T2", "mixed_small_queue_T2"],
+    "pilot_methods": ["joint", "B1"],
+    "primary_pairs": 1000,
+    "primary_n_rule": "v1 pilot-based reduction cannot be used: the repeated pilot was stopped by a measurement failure before estimating discordance. v2 fixes the original upper planning bound of 1000 pairs, with exact power sensitivity for delta=.10 at alpha=.05/3. Do not reduce N using incomplete pilot outcomes or G5 results. This numeric protocol lock does not release the G4 gate.",
+    "normal_pairs_per_condition": 400,
+    "normal_n_rationale": "Two rare harmful discordances cannot be assumed absent; 400 is a fixed precision/feasibility choice, not worst-case power assurance. A wide bound means not established; no extension after outcomes.",
+    "unit": "one distinct initial-pose/trace seed block, with methods run once each; packets/frames/decisions are not replications",
+    "normal_scope": "random initial poses on the fixed 0.75m geometry; normal link deterministic; not independent real-world networks"
+  },
+  "methods": {
+    "joint": {"baseline": "G4-04", "variant": "joint", "lambda": 1.0},
+    "common": {"baseline": "G4-04", "variant": "common", "lambda": 1.0},
+    "decode": {"baseline": "G4-04", "variant": "decode", "lambda": 1.0},
+    "task": {"baseline": "G4-04", "variant": "task", "lambda": 1.0},
+    "scalar": {"baseline": "G4-04", "variant": "scalar", "lambda": 1.0},
+    "B0": {"baseline": "B0", "lambda": 0.1},
+    "B1": {"baseline": "B1", "lambda": 1.0},
+    "B2": {"baseline": "B2", "lambda": 0.1},
+    "B3": {"baseline": "B3", "lambda": 0.1}
+  },
+  "secondary_comparisons": [
+    {"name": "strong_control", "methods": ["joint", "B3"], "conditions": ["normal_T1", "normal_T2", "mixed_small_queue_T2"], "paired_blocks": 50, "reuse": "first 50 prelisted main blocks and their joint outcome; append B3 in balanced block order", "scope": "descriptive; report B3 beating R; not claimed published-SOTA reproduction"},
+    {"name": "information_value", "methods": ["joint", "common", "decode", "task", "scalar"], "conditions": ["normal_T1"], "paired_blocks": 50, "reuse": "first 50 prelisted normal_T1 main blocks", "scope": "H2 joint-v-decode, H1 joint-v-task, joint-v-common, joint-v-scalar; fixed same lambda, no confirmatory p-value claim"},
+    {"name": "normal_T2_harm", "methods": ["joint", "common"], "conditions": ["normal_T2"], "paired_blocks": 50, "reuse": "first 50 prelisted normal_T2 main blocks", "scope": "preserve G4-04 worsening condition"},
+    {"name": "legacy_anchors", "methods": ["B0", "B2"], "conditions": ["normal_T1", "normal_T2", "mixed_small_queue_T2"], "paired_blocks": 10, "reuse": "first 10 prelisted main blocks", "scope": "descriptive context, not an equally powered superiority comparison"}
+  ],
+  "resource_curve": {
+    "methods": ["joint", "B1"], "tasks": ["T1", "T2"], "link": "normal 6Mbps/10ms",
+    "budget_multipliers": [0.25, 0.5, 0.75, 1.0], "pairs_per_task_per_budget": 30,
+    "scale": "multiply total/uplink/downlink rate_bps and max_ip_bytes of base budget; keep bursts and FEC fixed",
+    "same_seed_across_budgets": true,
+    "scope": "exploratory curve; 30/30 successes cannot establish 95% success with one-sided 95% lower bound, so do not claim validated minimum budget or 20% resource target",
+    "budget_target": "20% reduction at the same established success level; otherwise unconfirmed"
+  },
+  "stress_diagnostics": {
+    "methods": ["joint", "common"], "task": "T2", "pairs_per_condition": 10, "duration_s": 8,
+    "conditions": ["unknown_capacity_200kbps", "pacer_100kbps", "notification_blackout_at_2p5s", "synthetic_compute_cutoff"],
+    "scope": "mechanism/fallback/stop diagnosis only; never pool 8s diagnostic failures into 60s success rates or call synthetic timeout real CPU overload"
+  },
+  "fixed_runtime": {
+    "configuration": "Release", "ui": "headless", "debugger": false, "process_priority": "above_normal", "precise_wait": true,
+    "serial_execution": true, "duration_s": 60, "continue_traffic_after_terminal": true,
+    "camera_hz": 30, "physics_hz": 100, "control_hz": 20,
+    "video": "640x360 NV12, H264 1.5Mbps, existing no-B-picture/GOP/IDR policies frozen by code hash; encoder auto with actual backend logged",
+    "encoder_backend": "one backend per confirmatory cohort; changed host/driver/backend -> new cohort/version, no silent pooling",
+    "world": "existing common controller and braking; corridor width 0.75m; initial y uniform +/-0.05m T1 or +/-0.15m T2, yaw +/-5deg T1 or +/-10deg T2; round to six decimal places",
+    "scheduler_period_us": 20000, "prediction_horizon_us": 200000, "max_candidates": 22, "cooperative_compute_budget_us": 5000,
+    "timing_targets": {"p95_us": 2000, "p99_us": 5000}, "timing_scope": "per-trial and pooled descriptive quantiles, all overruns retained; no hard real-time guarantee",
+    "controller_and_deadlines": "source-hashed shared controller, 100ms command lifetime, 200ms observation lifetime, existing watchdog and braking; no method-specific relaxation",
+    "feedback": "same RSTA generation opportunities, wire format, bidirectional charging for all methods; masked methods pay notification bytes too",
+    "ip_budget_file": "config/reach_rt_g2_budget.json",
+    "normal_link": "both directions 6Mbps, 10ms, 65536 IP-byte queue, no loss",
+    "mixed_link": "both directions choose 1.5/6Mbps per 100ms time cell; 2% blackout-cell probability; delay 10ms+[0,10ms]; queues up8192/down16384 IP bytes; not 2% packet loss",
+    "randomness": "reach-time-trace-sha256-v1: separate scene/link.capacity/link.loss/link.jitter streams; sample link at serialization completion; no packet-count RNG",
+    "model": "artifacts/reach_g4_prediction_20260924/verification/study_02/paths.csv; no refit, calibration not used for selection",
+    "tuning": "zero additional tuning; G4-04 same-opportunity choices retained, including their all-failed tuning limitation"
+  },
+  "split": {
+    "pilot_seed_start": 405000,
+    "confirmation_seed_start": 505000,
+    "resource_seed_start": 605000,
+    "diagnostic_seed_start": 705000,
+    "selection": "v2 fixes primary N=1000 conservatively because pilot variance is unavailable; no condition/method/lambda/model changes from success outcomes; original v1 retained",
+    "holdout_rule": "no G5 outcomes before integer N, executable/model/source hashes, full order, trace hashes and all rules are sealed at G5-01",
+    "version_change": "algorithm/controller/model/config changes after lock require new version and new unused holdout seeds; retain old outcomes",
+    "generalization": "same PC, fixed geometric layout, synthetic family; no claim of new geometry/real 5G/other CPU/codec validation"
+  },
+  "outcomes_and_invalidity": {
+    "valid_failures": ["collision", "out_of_bounds", "timeout", "no_motion", "watchdog_stop", "no_decodable_image", "budget_exhaustion", "queue_loss", "out_of_domain_fallback"],
+    "method_failures_not_excluded": ["camera/control/physics deadline missed", "native crash", "deadlock/launcher timeout", "accepted pose allowance violation", "missing or inconsistent measurement without proven external cause"],
+    "method_failure_success_score": 0,
+    "method_failure_time_score_s": 60,
+    "incomplete_resource_window": "do not compare partial bytes as a full-window saving; resource result unavailable and report incidence per method",
+    "external_exclusion_requires": "independent evidence of power loss, OS reboot/suspend, operator cancellation, another unintended process owning the experiment port, or disk full; unknown high load is not sufficient",
+    "external_retry": "at most one complete all-method block retry with identical scenario; preserve original and reason; second external interruption ends cohort as incomplete",
+    "systematic_mismatch": "wrong exe/config/trace/model/backend, audit causality/accounting error -> hold cohort and G4/G5 gate; no performance conclusion from that cohort",
+    "pilot_stop": "complete current pair then stop on method/measurement failure; amendment and new pilot plan required before restart; no silent replacement",
+    "fallback_is_valid": true,
+    "unknown_domains": "keep all prelisted out-of-domain observations; report fallback fraction, do not trim to supported subset for primary analysis",
+    "missing_pair": "do not unpair survivors; list missing pair, withhold paired conclusion; no sample-size top-up selected by outcomes"
+  },
+  "reporting": {
+    "primary": ["n11,n10,n01,n00 per condition", "success fraction and exact binomial interval", "paired difference in percentage points with interval", "adjusted exact one-sided p", "all-method-failure and external-invalid counts"],
+    "secondary": ["failure-penalized completion time with 60s for failure", "full-window IP bytes and category breakdown", "valid full-window resource pairs count", "control AoI", "freeze duration", "stop reasons", "fallback/unsupported fraction", "decision p95/p99 and over5ms count"],
+    "no_success_only_headline": true,
+    "no_posthoc_condition_weights": true,
+    "optimality_target": "finite-model gap maximum <=0.05 absolute success probability as a new forward target; G4-04 observed 0.0703125 is target missed, not relabelled; no live-optimality claim",
+    "sources": ["https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm", "https://www.statsmodels.org/v0.12.2/generated/statsmodels.stats.contingency_tables.mcnemar.html"]
+  }
+}

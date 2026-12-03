@@ -26,9 +26,17 @@ namespace net {
         UdpReceiver();
         ~UdpReceiver();
         void SetDatagramSendHook(DatagramSendHook hook){sendHook_=std::move(hook);}
+        void SetDeadlineDatagramSendHook(DeadlineDatagramSendHook hook){deadlineSendHook_=std::move(hook);}
         void SetReassemblyObserver(FrameReassembler::Observer observer){reassembler_.SetObserver(std::move(observer));}
+        void SetArrivalObserver(std::function<void(const FrameAckInfo&,uint64_t)> observer){arrivalObserver_=std::move(observer);}
         void SetCompletedObserver(std::function<void(const CompletedFrame&)> observer){completedObserver_=std::move(observer);}
         void SetCompletedRejectionObserver(std::function<void(uint32_t,uint32_t,uint32_t)> observer){completedRejectionObserver_=std::move(observer);}
+        // Configure before Start; applies equally to every research sender.
+        void SetComparisonCommon(bool enabled,FrameReassembler::CommonObserver observer={}){reassembler_.SetComparisonCommon(enabled,std::move(observer));comparisonCommon_=enabled;}
+        void SetH264RecoveryPolicy(uint64_t captureWindowUs,uint64_t gapWaitUs){reassembler_.SetH264CaptureRecoveryWindowUs(captureWindowUs);jitterBuffer_.SetGapWaitUs(gapWaitUs);}
+        void SetH264IdrPassiveCompletion(bool enabled){reassembler_.SetH264IdrPassiveCompletion(enabled);}
+        void SetH264DeltaPassiveCompletion(bool enabled){reassembler_.SetH264DeltaPassiveCompletion(enabled);}
+        void SetH264RequireCaptureForMissingAck(bool enabled){reassembler_.SetH264RequireCaptureForMissingAck(enabled);}
 
         bool Start(uint16_t listenPort, bool loopbackOnly = false, bool orderedDecodeQueue = false);
         uint16_t BoundPort() const { return boundPort_; }
@@ -57,8 +65,11 @@ namespace net {
             bool syncRisk = false
         );
     private:
+        bool comparisonCommon_=false;
         DatagramSendHook sendHook_;
+        DeadlineDatagramSendHook deadlineSendHook_;
         std::function<void(const CompletedFrame&)> completedObserver_;
+        std::function<void(const FrameAckInfo&,uint64_t)> arrivalObserver_;
         std::function<void(uint32_t,uint32_t,uint32_t)> completedRejectionObserver_;
         void ReceiveLoop();
 
@@ -127,7 +138,7 @@ namespace net {
             const sockaddr_in& toAddr
         );
 
-        void SendRnvpAck(
+        bool SendRnvpAck(
             const RnvpHeaderV1& dataHeader,
             const FrameAckInfo& ackInfo,
             const sockaddr_in& toAddr
@@ -250,6 +261,7 @@ namespace net {
         std::deque<PendingTransportFeedback> pendingTransportFeedback_;
         bool hasLastTransportFeedbackSequence_ = false;
         uint32_t lastTransportFeedbackSequence_ = 0;
+        uint32_t transportFeedbackStream_=0;
         uint16_t transportFeedbackSequence_ = 1;
         uint64_t lastTransportFeedbackSendUs_ = 0;
 

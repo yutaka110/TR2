@@ -1,4 +1,5 @@
 #include "ReachRobotWorld.h"
+#include "ReachLandmarks.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -47,7 +48,7 @@ void PaintIdentity(std::vector<uint8_t>& pixels,uint32_t id,uint32_t stream) {
     }
 }
 }
-RobotWorld::RobotWorld(std::string task,double y,double yaw,double width):task_(std::move(task)),corridorWidth_(width) {
+RobotWorld::RobotWorld(std::string task,double y,double yaw,double width,bool route):routeLandmarks_(route),task_(std::move(task)),corridorWidth_(width) {
     if((task_!="T1"&&task_!="T2")||!std::isfinite(y)||!std::isfinite(yaw)||!std::isfinite(width)||width<.65||width>.9)
         throw std::runtime_error("invalid robot world");
     truth_.y=y; truth_.yaw=yaw;
@@ -85,7 +86,7 @@ std::vector<uint8_t> RobotWorld::CaptureNv12(uint32_t id,uint32_t stream) const 
     const double fx=Width/(2*std::tan(70*Pi/360));
     const double c=std::cos(truth_.yaw),s=std::sin(truth_.yaw);
     const double ox=truth_.x+.1*c,oy=truth_.y+.1*s,oz=.35;
-    const double markerX=task_=="T1"?4.0:2.8;
+    double markerX=task_=="T1"?4.0:2.8;
     std::vector<double> depths(Width*Height,30);
     constexpr uint16_t pattern=0x8B35; // fixed, asymmetric internal 4 x 4 marker
     for(uint32_t v=40;v<Height;++v) for(uint32_t u=0;u<Width;++u) {
@@ -126,10 +127,23 @@ std::vector<uint8_t> RobotWorld::CaptureNv12(uint32_t id,uint32_t stream) const 
                 pixels[v*640+u]=static_cast<uint8_t>(std::clamp(std::lround(pixels[v*640+u]*(1-coverage)+shade*coverage),0L,255L));
             }
     };
-    paint(.145,-.145,.205,.495,235);
-    paint(.12,-.12,.23,.47,16);
-    for(int row=0;row<4;++row)for(int col=0;col<4;++col)if((pattern>>(row*4+col))&1)
-        paint(.08-col*.04,.04-col*.04,.39-row*.04,.43-row*.04,235);
+    if(routeLandmarks_){
+        // Painter order preserves the nearer panel when marker projections overlap.
+        std::array<size_t,RouteLandmarks.size()> order;for(size_t i=0;i<order.size();++i)order[i]=i;
+        std::sort(order.begin(),order.end(),[&](size_t a,size_t b){const auto&A=RouteLandmarks[a];const auto&B=RouteLandmarks[b];return c*A.x+s*A.y>c*B.x+s*B.y;});
+        for(auto index:order){const auto&m=RouteLandmarks[index];markerX=m.x;
+            const double half=m.side/2,cell=m.side/6,margin=m.side*.105;
+            paint(m.y+half+margin,m.y-half-margin,m.z-half-margin,m.z+half+margin,235);
+            paint(m.y+half,m.y-half,m.z-half,m.z+half,16);
+            for(int row=0;row<4;++row)for(int col=0;col<4;++col)if((m.pattern>>(row*4+col))&1)
+                paint(m.y+half-cell*(col+1),m.y+half-cell*(col+2),m.z+half-cell*(row+2),m.z+half-cell*(row+1),235);
+        }
+    }else{
+        paint(.145,-.145,.205,.495,235);
+        paint(.12,-.12,.23,.47,16);
+        for(int row=0;row<4;++row)for(int col=0;col<4;++col)if((pattern>>(row*4+col))&1)
+            paint(.08-col*.04,.04-col*.04,.39-row*.04,.43-row*.04,235);
+    }
     PaintIdentity(pixels,id,stream); return pixels;
 }
 PixelIdentity ReadPixelIdentity(const uint8_t* y,uint32_t pitch,uint32_t width,uint32_t height) {
@@ -146,7 +160,7 @@ PixelIdentity ReadPixelIdentity(const uint8_t* y,uint32_t pitch,uint32_t width,u
     for(int i=0;i<4;++i) { result.frameId|=uint32_t(bytes[2+i])<<(8*i); result.streamId|=uint32_t(bytes[6+i])<<(8*i); }
     return result;
 }
-std::string RobotWorld::ModelJson(bool visualControl,bool commandUdp) {
+std::string RobotWorld::ModelJson(bool visualControl,bool commandUdp,bool route) {
     std::string model=R"({"model":"planar_kinematic_v1","coordinate_axes":"x_forward_y_left_z_up","radius_m":0.20,"max_v_m_s":0.30,"max_w_rad_s":0.8,"acceleration_m_s2":0.30,"braking_m_s2":0.60,"angular_acceleration_rad_s2":1.6,"slip":false,"camera":{"width":640,"height":360,"horizontal_fov_deg":70,"forward_m":0.10,"height_m":0.35,"distortion":false,"format":"NV12","bitrate_bps":1500000,"fps":30,"marker_rasterisation":"analytic_polygon_pixel_coverage"},"marker":{"side_m":0.24,"internal_pattern_hex":"8B35","grid_including_border":6},"command_source":"time_script_v1","script":"v=0.15 until 12s, then 0; w=0","truth_access":"renderer_evaluator_dashboard_only","visual_control":false,"reverse_command_udp":false,"diagnostic_barcode_rows":[0,39],"task_deadline_s":60,"success_hold_s":1})";
     if(visualControl){
         const auto at=model.find("time_script_v1");model.replace(at,std::string("time_script_v1").size(),"received_image_v1");
@@ -157,6 +171,7 @@ std::string RobotWorld::ModelJson(bool visualControl,bool commandUdp) {
         auto at=model.find("disabled; local image command adapter");model.replace(at,std::string("disabled; local image command adapter").size(),"disabled; reverse command UDP");
         at=model.find("\"reverse_command_udp\":false");model.replace(at,std::string("\"reverse_command_udp\":false").size(),"\"reverse_command_udp\":true");
     }
+    if(route){model.pop_back();model+=",\"active_marker_layout\":"+RouteLandmarksJson()+"}";}
     return model;
 }
 }

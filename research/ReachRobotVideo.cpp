@@ -64,6 +64,7 @@ struct RobotVideo::Impl {
     RobotVideoView view;
     std::unique_ptr<MarkerRecognizer> recognizer;
     BufferedLog observations;
+    BufferedLog landmarkObservations;
     std::unique_ptr<DecodeJournal> decodeJournal;
     std::unique_ptr<Baseline> baseline;
     std::unique_ptr<ActionExecution> actions;
@@ -78,11 +79,29 @@ struct RobotVideo::Impl {
     uint32_t recognitionDelayMs=0;
     std::atomic<int> encoderPhase=0;
     std::atomic<uint64_t> encoderPhaseStart=0;
-    BufferedLog captures,encodedLog,audit,encoderTiming,decodeTiming;
+    BufferedLog captures,encodedLog,audit,encoderTiming,decodeTiming,pacingTiming,receiverCommon,pacerOutcomes;
     Impl(const FoundationConfig& c,ResearchSession& s,std::shared_ptr<BudgetTransport> b):config(c),session(s),budget(std::move(b)) {
         stream=static_cast<uint32_t>(std::stoul(s.Id().substr(0,8),nullptr,16)); if(!stream) stream=1;
         view.streamId=stream; dropFrame=DiagnosticDrop();
+        udp.SetH264RecoveryPolicy(190000,c.receiverGapWaitUs);
+        udp.SetH264IdrPassiveCompletion(c.idrPassiveCompletion);
+        udp.SetH264DeltaPassiveCompletion(c.deltaPassiveCompletion);
+        udp.SetH264RequireCaptureForMissingAck(c.receiverRequireCapture);
+        std::ofstream(s.Directory()/"receiver_recovery_model.json")<<R"({"version":"capture_recovery_v3","missing_ack_deadline_gate":true,"missing_ack_admission_gate":true,"capture_window_us":190000,"image_deadline_us":200000,"decode_gap_wait_us":)"
+            <<c.receiverGapWaitUs<<R"(,"idr_reference_window_us":0,"idr_passive_completion":)"
+            <<(c.idrPassiveCompletion?"true":"false")<<R"(,"require_capture_for_missing_ack":)"<<(c.receiverRequireCapture?"true":"false")
+            <<R"(,"delta_passive_completion":)"<<(c.deltaPassiveCompletion?"true":"false")
+            <<R"(,"delta_request_slack_us":12000,"delta_requires_common_and_capture":true,"missing_chunk_zero":"send time upper bound until V3 header arrives","keyframe_deadline_rescue":false,"scope":"explicit receiver comparison; unchanged control acceptance and network budget"})";
+        if(c.receiverComparisonCommon){
+            std::ofstream(s.Directory()/"receiver_comparison_model.json")<<R"({"version":"common_v1","hard_recovery_us":190000,"equality_expires":true,"pending_frames":16,"reservation_limit_bytes":8388608,"reservation_per_chunk":2400,"max_chunks":656,"tombstones":4096,"history_saturation":"fail_closed_190ms","max_au_bytes":787200,"fec_scratch_bytes":1200,"delta_passive_completion":)"<<(c.deltaPassiveCompletion?"true":"false")<<R"(,"memory_scope":"payload reservation; vector capacity and metadata separately logged; not process RSS"})";
+            receiverCommon.open(s.Directory()/"receiver_common.csv");receiverCommon.exceptions(std::ios::badbit|std::ios::failbit);
+            receiverCommon<<"event,outcome,stream_id,frame_id,sequence,chunk_index,chunk_count,fec,flags,packet_bytes,recv_return_us,apply_begin_us,event_us,publish_check_us,deadline_us,capture_known,pending_frames,reserved_bytes,peak_reserved_bytes,payload_bytes,payload_capacity,metadata_bytes,au_capacity,tombstones\n";
+            udp.SetComparisonCommon(true,[this](const net::FrameReassembler::CommonEvent& e){try{
+                receiverCommon<<e.event<<','<<e.outcome<<','<<e.streamId<<','<<e.frameId<<','<<e.sequence<<','<<e.chunkIndex<<','<<e.chunkCount<<','<<e.fec<<','<<e.flags<<','<<e.packetBytes<<','<<e.recvReturnUs<<','<<e.applyBeginUs<<','<<e.eventUs<<','<<e.publishCheckUs<<','<<e.deadlineUs<<','<<e.captureKnown<<','<<e.frames<<','<<e.reservedBytes<<','<<e.peakReservedBytes<<','<<e.payloadBytes<<','<<e.payloadCapacity<<','<<e.metadataBytes<<','<<e.auCapacity<<','<<e.tombstones<<'\n';
+            }catch(const std::exception& ex){Fail(ex.what());}});
+        }
         decodeJournal=std::make_unique<DecodeJournal>(s.Directory());
+        udp.SetArrivalObserver([this](const net::FrameAckInfo& a,uint64_t now){decodeJournal->live.Arrival(a,now);});
         udp.SetCompletedRejectionObserver([this](uint32_t id,uint32_t streamId,uint32_t witness){try{
             const auto reason="older_than_jitter_release:"+std::to_string(witness);
             decodeJournal->Event({"completed_rejected",id,streamId,MonotonicUs(),0,0,0,false,false,reason.c_str()});
@@ -103,11 +122,13 @@ struct RobotVideo::Impl {
         encoderTiming<<"frame_id,dequeued_us,queue_wait_us,remaining_queue,submit_us,sample_create_ms,process_input_ms,max_poll_us\n";
         decodeTiming<<"frame_id,callback_start_us,recognition_us,publish_wait_us,callback_us\n";
         if(c.HasVisualControl()) {
-            recognizer=std::make_unique<MarkerRecognizer>(c.task);
+            recognizer=std::make_unique<MarkerRecognizer>(c.task,true);
             observations.open(s.Directory()/"observations.csv");observations.exceptions(std::ios::badbit|std::ios::failbit);
             observations.precision(12);
-            observations<<"frame_id,stream_id,capture_us,received_us,valid,reason,x_m,y_m,yaw_rad,speed_m_s,speed_valid,position_error_m,yaw_error_rad,reprojection_rms_px,min_side_px,tl_u,tl_v,tr_u,tr_v,br_u,br_v,bl_u,bl_v\n";
-            auto model=MarkerRecognizer::ModelJson();
+            observations<<"frame_id,stream_id,capture_us,received_us,valid,reason,x_m,y_m,yaw_rad,speed_m_s,speed_valid,position_error_m,yaw_error_rad,reprojection_rms_px,min_side_px,tl_u,tl_v,tr_u,tr_v,br_u,br_v,bl_u,bl_v,enclosure_valid,enclosure_bins,enclosure_x_min,enclosure_x_max,enclosure_y_min,enclosure_y_max,enclosure_yaw_min,enclosure_yaw_max,corner_axis_bound_px\n";
+            landmarkObservations.open(s.Directory()/"landmark_observations.csv");landmarkObservations.exceptions(std::ios::badbit|std::ios::failbit);landmarkObservations.precision(12);
+            landmarkObservations<<"frame_id,capture_us,landmark_id,tl_u,tl_v,tr_u,tr_v,br_u,br_v,bl_u,bl_v,used_in_geometry\n";
+            auto model=MarkerRecognizer::ModelJson(true);
             if(c.stage=="command_udp"){
                 auto at=model.find("local_diagnostic_adapter");model.replace(at,std::string("local_diagnostic_adapter").size(),"RCMD_v1_UDP");
                 at=model.find("\"command_udp\": false");model.replace(at,std::string("\"command_udp\": false").size(),"\"command_udp\": true");
@@ -120,16 +141,32 @@ struct RobotVideo::Impl {
         captures<<"frame_id,stream_id,capture_us,encoder_input_pts_100ns,render_us,queue_depth\n";
         encodedLog<<"frame_id,stream_id,capture_us,output_pts_100ns,encoder_output_us,bytes,idr,diagnostic_drop,drain\n";
         audit<<"frame_id,stream_id,pixel_id,pixel_stream,pixel_valid,capture_us,expected_capture_us,output_pts_100ns,matched_source_pts_us,decoded_us,age_ms,identity_match,duplicate\n";
-        std::ofstream(s.Directory()/"world_model.json")<<RobotWorld::ModelJson(c.HasVisualControl(),c.stage=="command_udp");
+        std::ofstream(s.Directory()/"world_model.json")<<RobotWorld::ModelJson(c.HasVisualControl(),c.stage=="command_udp",true);
         if(budget)udp.SetDatagramSendHook([this](SOCKET socket,std::span<const uint8_t> data,const sockaddr_in& address){
             auto target=address;target.sin_port=htons(feedbackIngress);return budget->Send(false,socket,data,target);});
+        if(budget)udp.SetDeadlineDatagramSendHook([this](SOCKET socket,std::span<const uint8_t> data,const sockaddr_in& address,uint64_t deadline){
+            auto target=address;target.sin_port=htons(feedbackIngress);return budget->Send(false,socket,data,target,deadline);});
         Require(udp.Start(0,true,true),"loopback UDP receiver start failed");
         udp.SetJitterBufferAutoModeEnabled(false); udp.SetJitterBufferTargetDelayMs(0);
         if(c.boundedLink)link=std::make_unique<DatagramLink>(c.uplink,s.Directory(),"uplink",udp.BoundPort());
         sender=std::make_unique<NetworkManager>("127.0.0.1",link?link->Port():udp.BoundPort());
-        if(c.baseline=="G4-01"||c.baseline=="G4-02"||c.baseline=="G4-03"||c.baseline=="G4-04")actions=std::make_unique<ActionExecution>(*budget,s.Directory(),c.baseline!="G4-01"?sender.get():nullptr,c.task=="T1"?1:2,c.baseline=="G4-03"||c.baseline=="G4-04",c.baseline=="G4-04",c.baselineLambda);
+        if(c.baseline=="G4-01"||c.baseline=="G4-02"||c.baseline=="G4-03"||c.baseline=="G4-04")actions=std::make_unique<ActionExecution>(*budget,s.Directory(),c.baseline!="G4-01"?sender.get():nullptr,c.task=="T1"?1:2,c.baseline=="G4-03"||c.baseline=="G4-04",c.baseline=="G4-04",c.baselineLambda,c.senderCongestion,c.senderTransition,c.senderSpacingRateBps,c.senderValidateFeedback,c.senderConditionalTransition,c.senderFloorRecheck,c.senderRetainInflight);
         else if(!c.baseline.empty())baseline=std::make_unique<Baseline>(c.baseline,c.baselineLambda,static_cast<uint32_t>(std::min(c.ipBudget.total.rateBps,c.ipBudget.up.rateBps)),s.Directory());
         sender->SetPacingEnabled(false); sender->SetFecEnabled(false); sender->SetAdaptiveFecEnabled(false);
+        sender->SetPacketSpacingRateBps(c.senderSpacingRateBps);
+        sender->SetResearchFifoPacing(c.senderTransition);
+        pacingTiming.open(s.Directory()/"pacer_timing.csv");pacingTiming.exceptions(std::ios::badbit|std::ios::failbit);
+        pacingTiming<<"event,event_us,start_us,due_us,enqueue_us,frame_id,packet_sequence,ip_bytes,queued_packets,rate_bps\n";
+        sender->SetPacingObserver([this](const net::PacketPacer::Event& e){pacingTiming<<e.kind<<','<<e.nowUs<<','<<e.startUs<<','<<e.dueUs<<','<<e.enqueueUs<<','<<e.frameId<<','<<e.sequence<<','<<e.ipBytes<<','<<e.queued<<','<<e.rateBps<<'\n';});
+        if(c.receiverComparisonCommon){
+            pacerOutcomes.open(s.Directory()/"pacer_outcomes.csv");pacerOutcomes.exceptions(std::ios::badbit|std::ios::failbit);
+            pacerOutcomes<<"event,event_us,enqueue_order,enqueue_us,deadline_us,stream_id,frame_id,sequence,chunk_index,packet_type,ip_bytes,queued_packets\n";
+            sender->SetPacingOutcomeObserver([this](const net::PacketPacer::Event& e){try{
+                pacerOutcomes<<e.kind<<','<<e.nowUs<<','<<e.enqueueOrder<<','<<e.enqueueUs<<','<<e.dueUs<<','<<e.streamId<<','<<e.frameId<<','<<e.sequence<<','<<e.chunkIndex<<','<<unsigned(e.packetType)<<','<<e.ipBytes<<','<<e.queued<<'\n';
+            }catch(const std::exception& ex){Fail(ex.what());}});
+        }
+        std::ofstream(s.Directory()/"sender_pacing_model.json")<<R"({"version":"packet_spacing_v2","wait":"high_resolution_timer_with_cancel","reject_consumes_interval":false,"packet_spacing_rate_bps":)"<<c.senderSpacingRateBps
+            <<R"(,"ip_overhead_bytes":28,"idle_credit":false,"scope":"queued video, FEC and repairs; completion-anchored interval; common budget unchanged; no link oracle"})";
         if(budget){
             Require(sender->ConfigureResearchControlSocket(),"research feedback socket configuration failed");
             sender->SetDatagramSendHook([this](SOCKET socket,std::span<const uint8_t> data,const sockaddr_in& address){return actions?actions->Send(socket,data,address):budget->Send(true,socket,data,address);});
@@ -150,8 +187,9 @@ struct RobotVideo::Impl {
         session.Event("robot_video_started","loopback port="+std::to_string(udp.BoundPort())+"; stream="+std::to_string(stream)+"; diagnostic_drop="+std::to_string(dropFrame));
     }
     ~Impl() {
-        closing=true; if(worker.joinable()) worker.join();if(actions)actions->StopScheduler(); decoder.Stop(); udp.Stop();if(sender){sender->StopRNVPControlReceiver();if(actions)sender->StopResearchPacer();}
+        closing=true; if(worker.joinable()) worker.join();if(actions)actions->StopScheduler(); decoder.Stop(); udp.Stop();if(sender){sender->StopRNVPControlReceiver();sender->StopResearchPacer();}
         if(actions)actions->Close();
+        udp.SetComparisonCommon(false);if(sender)sender->SetPacingOutcomeObserver({});
     }
     void Fail(const std::string& reason) { std::lock_guard lock(mutex); if(error.empty()) error=reason; }
     void Phase(int phase){encoderPhaseStart=MonotonicUs();encoderPhase=phase;}
@@ -199,9 +237,12 @@ struct RobotVideo::Impl {
                 observation=recognizer->Process({luma,size_t(pitch)*360,640,360,pitch,f.frameId,f.streamId,
                     f.cameraCaptureCompletedTimeUs,MonotonicUs(),match&&f.referenceTrusted});
                 const auto& o=observation;
+                for(int used:{0,1})for(const auto& landmark:used?o.landmarks:o.rejectedLandmarks){landmarkObservations<<o.frameId<<','<<o.captureUs<<','<<landmark.id;for(auto corner:landmark.corners)landmarkObservations<<','<<corner.u<<','<<corner.v;landmarkObservations<<','<<used<<'\n';}
                 observations<<o.frameId<<','<<o.streamId<<','<<o.captureUs<<','<<o.receivedUs<<','<<o.valid<<','<<o.reason<<','
                     <<o.x<<','<<o.y<<','<<o.yaw<<','<<o.speed<<','<<o.speedValid<<','<<o.positionErrorM<<','<<o.yawErrorRad<<','<<o.reprojectionRms<<','<<o.minSidePx;
-                for(auto corner:o.corners)observations<<','<<corner.u<<','<<corner.v;observations<<'\n';
+                for(auto corner:o.corners)observations<<','<<corner.u<<','<<corner.v;
+                const auto& e=o.envelope;
+                observations<<','<<e.valid<<','<<e.feasibleBins<<','<<e.xMin<<','<<e.xMax<<','<<e.yMin<<','<<e.yMax<<','<<e.yawMin<<','<<e.yawMax<<",1\n";
             }
             const auto recognitionUs=MonotonicUs()-recognitionStart;
             const auto adoptionUs=MonotonicUs();
@@ -213,7 +254,7 @@ struct RobotVideo::Impl {
                 ++view.decoded;if(match)++view.matched;else++view.errors;
                 if(recognizer){view.observation=std::move(observation);if(view.observation.valid)++view.recognized;else++view.rejected;}
                 if(match)view.lastDecodedFrameId=f.frameId;
-                if(displayReady){view.frameId=f.frameId;view.ageMs=age;view.bgra=std::move(bgra);}
+                if(displayReady){view.frameId=f.frameId;view.ageMs=age;view.displayedCaptureUs=f.cameraCaptureCompletedTimeUs;view.bgra=std::move(bgra);}
             }
             maxRecognition=std::max(maxRecognition,recognitionUs);maxPublishWait=std::max(maxPublishWait,publishWait);
             decodeTiming<<f.frameId<<','<<callbackStart<<','<<recognitionUs<<','<<publishWait<<','<<MonotonicUs()-callbackStart<<'\n';
@@ -263,14 +304,18 @@ struct RobotVideo::Impl {
                     proof.write(reinterpret_cast<const char*>(output.bytes.data()),output.bytes.size());
                 }
                 NetworkManager::RnvpFrameProtectionOptions protection;
+                Phase(5); // AU scheduling/selection: distinguish from codec poll/submit.
                 if(actions&&actions->Scheduled())actions->Queue(identity->frameId,stream,identity->captureUs,std::move(payload),idr,dropped);
                 else{const bool offer=actions?actions->Plan(identity->frameId,stream,identity->captureUs,payload.size(),idr,protection):!baseline||baseline->Plan(identity->frameId,identity->captureUs,payload.size(),idr,*sender,protection);
-                    if(!dropped&&offer) sender->SendRNVPFragmented(payload,identity->frameId,net::CodecType::H264,stream,idr,protection);}
+                    Phase(6);if(!dropped&&offer) sender->SendRNVPFragmented(payload,identity->frameId,net::CodecType::H264,stream,idr,protection);}
+                Phase(0);
                 encodedLog<<identity->frameId<<','<<stream<<','<<identity->captureUs<<','<<output.pts100ns<<','<<now<<','<<output.bytes.size()<<','<<idr<<','<<dropped<<','<<drain<<'\n';
                 std::lock_guard lock(mutex); ++view.encoded; if(!dropped)++view.sent; if(drain)++encoderTail;
                 return true;
             };
             uint64_t closeDeadline=0,lastKeyframeRequest=0;
+            uint32_t appliedRate=1500000;BufferedLog rateLog;
+            if(config.senderCongestion){rateLog.open(session.Directory()/"encoder_rate.csv");rateLog.exceptions(std::ios::badbit|std::ios::failbit);rateLog<<"event_us,frame_id,before_bps,requested_bps,api_applied\n";}
             for(;;) {
                 if(closing&&!closeDeadline)closeDeadline=MonotonicUs()+3000000;
                 Require(!closeDeadline||MonotonicUs()<closeDeadline,"encoder input shutdown timed out");
@@ -282,6 +327,7 @@ struct RobotVideo::Impl {
                     else if(closing) break;
                 }
                 if(hasFrame) {
+                    if(config.senderCongestion){const auto rate=actions->EncoderRate();if(rate!=appliedRate){const auto at=MonotonicUs();const bool ok=encoder.SetTargetBitrate(rate);rateLog<<at<<','<<frame.identity.frameId<<','<<appliedRate<<','<<rate<<','<<ok<<'\n';Require(ok,"encoder rate control unsupported");appliedRate=rate;}}
                     const auto dequeued=MonotonicUs(),queueWait=dequeued-frame.identity.captureUs;
                     maxQueueWait=std::max(maxQueueWait,queueWait);
                     const bool requestDue=frame.identity.frameId==45||dequeued>=lastKeyframeRequest+500000;
@@ -340,7 +386,8 @@ void RobotVideo::Capture(const RobotWorld& world) {
 RobotVideoView RobotVideo::View() {
     auto& p=*impl_; net::DecodedVideoFrame discarded;
     while(p.decoder.TryGetLatestFrame(discarded)) p.udp.NotifyDisplayFrame();
-    std::lock_guard lock(p.mutex); return p.view;
+    RobotVideoView result;{std::lock_guard lock(p.mutex);result=p.view;}
+    result.pipeline=p.decodeJournal->live.Snapshot();result.snapshotUs=MonotonicUs();return result;
 }
 VisualObservation RobotVideo::Observation(){std::lock_guard lock(impl_->mutex);return impl_->view.observation;}
 void RobotVideo::Check(){if(impl_->actions)impl_->actions->CheckScheduler();if(impl_->budget)impl_->budget->Check();if(impl_->link)impl_->link->Check();std::lock_guard lock(impl_->mutex);if(!impl_->error.empty())throw std::runtime_error(impl_->error);}
@@ -361,8 +408,34 @@ bool RobotVideo::Finish() {
     const bool decoderDrained=p.decoder.DecoderDrainComplete();
     const auto decoderStats=p.decoder.GetStats();
     const auto transportStats=p.udp.GetStats();
-    p.Checkpoint("decoder_stop");stopStart=MonotonicUs();p.decoder.Stop();p.udp.Stop();p.decoderStopUs=MonotonicUs()-stopStart;
+    // Save stage counts before teardown: buffered CSVs may be unavailable after
+    // a native runtime failure. Distinguish encoded, queued and actually sent.
+    {
+        const auto snapshot=View();const auto pacing=p.sender->GetPacingStats();
+        std::ofstream out(p.session.Directory()/"pipeline_before_stop.json");out.exceptions(std::ios::badbit|std::ios::failbit);
+        out<<"{\"captured\":"<<snapshot.captured<<",\"encoded\":"<<snapshot.encoded
+           <<",\"offered_to_scheduler\":"<<snapshot.sent<<",\"pacer_enqueued\":"<<pacing.enqueuedPackets
+           <<",\"pacer_sent\":"<<pacing.sentPackets<<",\"reassembled\":"<<transportStats.completedFrames
+           <<",\"decoded\":"<<snapshot.decoded<<",\"decoder_drained\":"<<(decoderDrained?"true":"false")<<"}";
+    }
+    p.Checkpoint("decoder_stop");stopStart=MonotonicUs();p.decoder.Stop();
+    p.Checkpoint("udp_stop");p.udp.Stop();p.decoderStopUs=MonotonicUs()-stopStart;
+    p.Checkpoint("feedback_receiver_stop");p.sender->StopRNVPControlReceiver();
+    p.Checkpoint("pacer_stop");p.sender->StopResearchPacer();
+    p.Checkpoint("common_logs_close");p.pacingTiming.close();if(p.config.receiverComparisonCommon){p.receiverCommon.close();p.pacerOutcomes.close();}
+    const auto pacer=p.sender->GetPacingStats();
+    std::ofstream(p.session.Directory()/"pacer_summary.json")<<"{\"high_resolution_timer_available\":"<<(pacer.highResolutionTimerAvailable?"true":"false")
+        <<",\"wait_failures\":"<<pacer.waitFailures<<",\"dispatch_rejected\":"<<pacer.dispatchRejectedPackets<<",\"deadline_dropped\":"<<pacer.deadlineDroppedPackets
+        <<",\"overflow_dropped\":"<<pacer.overflowDroppedPackets<<",\"max_queue_delay_ms\":"<<pacer.maxQueueDelayMs<<"}";
     p.Checkpoint("stopped");
+    {
+        const auto live=p.decodeJournal->live.Snapshot();
+        std::ofstream ui(p.session.Directory()/"live_pipeline_summary.json");ui.exceptions(std::ios::badbit|std::ios::failbit);
+        ui<<"{\"version\":\"live_pipeline_v1\",\"presentation_only\":true,\"stages\":[";
+        for(size_t i=0;i<live.stages.size();++i){const auto& v=live.stages[i];if(i)ui<<',';
+            ui<<"{\"count\":"<<v.count<<",\"rejected\":"<<v.rejected<<",\"frame_id\":"<<v.frame<<",\"event_us\":"<<v.eventUs<<",\"reason\":"<<JsonString(v.reason)<<'}';}
+        ui<<"],\"displayed_frame_id\":"<<p.view.frameId<<",\"displayed_capture_us\":"<<p.view.displayedCaptureUs<<'}';
+    }
     std::lock_guard lock(p.mutex); p.decoderTail=p.view.decoded-before;
     const bool complete=p.view.encoded==p.view.captured&&p.view.sent==p.view.captured&&p.view.decoded==p.view.sent;
     p.passed=p.error.empty()&&p.view.errors==0&&(p.link||p.view.decoded>0)&&decoderDrained&&
@@ -387,6 +460,7 @@ bool RobotVideo::Finish() {
        <<",\"input_need_events\":"<<p.inputCredits.events<<",\"input_submissions\":"<<p.inputCredits.submitted<<",\"maximum_input_credits\":"<<p.inputCredits.maximum<<"}"
        <<",\"command_source\":"<<JsonString(p.recognizer?"received_image_v1":"time_script_v1")<<",\"closed_loop_validated\":false}\n";
     if(p.observations.is_open())p.observations.close();
+    if(p.landmarkObservations.is_open())p.landmarkObservations.close();
     p.captures.close();p.encodedLog.close();p.audit.close();p.encoderTiming.close();p.decodeTiming.close();SaveBmp(p.session.Directory()/"last_received.bmp",p.view.bgra);
     p.decodeJournal->Close();
     p.finished=true;return p.passed;

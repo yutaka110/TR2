@@ -188,6 +188,10 @@ public:
     void SetPacingEnabled(bool enabled);
     bool IsPacingEnabled() const;
     void SetPacingTargetBitrateKbps(uint32_t bitrateKbps);
+    void SetPacketSpacingRateBps(uint32_t rateBps);
+    void SetResearchFifoPacing(bool enabled){packetPacer_.SetFifoOrder(enabled);}
+    void SetPacingOutcomeObserver(net::PacketPacer::Observer observer){packetPacer_.SetOutcomeObserver(std::move(observer));}
+    void SetPacingObserver(net::PacketPacer::Observer observer){packetPacer_.SetObserver(std::move(observer));}
     net::PacketPacerStats GetPacingStats() const;
     void SetFecEnabled(bool enabled);
     bool IsFecEnabled() const;
@@ -516,7 +520,7 @@ private:
         uint64_t deadlineUs
     );
 
-    void SendPacketWithSimulation(
+    bool SendPacketWithSimulation(
         std::vector<uint8_t>&& packet,
         const char* context
     );

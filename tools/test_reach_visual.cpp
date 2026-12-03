@@ -28,8 +28,10 @@ int main(int argc,char** argv){
             MarkerRecognizer recognizer(task);
             for(int sample=0;sample<3;++sample){
                 if(sample){world.Command(.15,0);for(int i=0;i<500;++i)world.Step(.01);}
-                auto pixels=world.CaptureNv12(sample+1,5);uint64_t capture=1000000+sample*5000000;
-                auto o=recognizer.Process({pixels.data(),pixels.size(),640,360,640,uint32_t(sample+1),5,capture,capture+1000,true});
+                auto pixels=world.CaptureNv12(sample*2+1,5);uint64_t capture=1000000+sample*5000000;
+                auto o=recognizer.Process({pixels.data(),pixels.size(),640,360,640,uint32_t(sample*2+1),5,capture,capture+1000,true});
+                check(!o.valid&&o.reason=="pose_reacquiring","isolated calibration image requires confirmation");
+                o=recognizer.Process({pixels.data(),pixels.size(),640,360,640,uint32_t(sample*2+2),5,capture+33333,capture+34333,true});
                 const auto& t=world.Truth();const double pe=std::hypot(o.x-t.x,o.y-t.y),ye=std::abs(o.yaw-t.yaw);
                 ++total;if(o.valid){++valid;maxPosition=std::max(maxPosition,pe);maxYaw=std::max(maxYaw,ye);}
                 calibration<<task<<','<<y<<','<<yaw<<','<<sample<<','<<t.x<<','<<t.y<<','<<t.yaw<<','<<o.valid<<','<<o.reason<<','<<o.x<<','<<o.y<<','<<o.yaw<<','<<pe<<','<<ye<<','<<o.reprojectionRms<<','<<o.minSidePx<<'\n';
@@ -37,15 +39,17 @@ int main(int argc,char** argv){
         }
         RobotWorld world("T2");auto pixels=world.CaptureNv12(1,10);MarkerRecognizer detector("T2");
         auto input=ReceivedLuma{pixels.data(),pixels.size(),640,360,640,1,10,1000000,1001000,true};
-        auto o=detector.Process(input);check(o.valid,"central marker detected");
+        auto first=detector.Process(input);check(!first.valid&&first.reason=="pose_reacquiring","first estimate cannot control");
+        input.frameId=2;input.captureUs+=33333;input.receivedUs+=33333;
+        auto o=detector.Process(input);check(o.valid,"central marker confirmed");
         check(std::abs(o.x)<.12&&std::abs(o.y)<.12&&std::abs(o.yaw)<.08,"central known pose estimated from pixels");
         check(detector.Process(input).reason=="out_of_order","duplicate image rejected");
-        input.frameId=2;input.captureUs+=33333;input.receivedUs+=33333;
+        input.frameId=3;input.captureUs+=33333;input.receivedUs+=33333;
         auto again=detector.Process(input);check(again.valid&&again.speedValid&&again.speed<.001,"stationary image speed");
-        input.frameId=3;input.captureUs+=33333;input.receivedUs=input.captureUs+200001;
+        input.frameId=4;input.captureUs+=33333;input.receivedUs=input.captureUs+200001;
         check(detector.Process(input).reason=="stale_at_receive","stale pixel input rejected");
         input.streamId=11;input.frameId=1;input.receivedUs=input.captureUs+1000;
-        check(detector.Process(input).valid,"stream resets history");
+        check(detector.Process(input).reason=="pose_reacquiring","stream requires fresh confirmation");
         input.identityMatched=false;check(detector.Process(input).reason=="identity_unmatched","unmatched pixels rejected");
         input.identityMatched=true;input.streamId=12;input.bytes=20;check(detector.Process(input).reason=="invalid_pixels","short pixel buffer rejected");input.bytes=pixels.size();
         std::fill(pixels.begin()+40*640,pixels.begin()+360*640,uint8_t{180});input.streamId=13;
@@ -60,8 +64,12 @@ int main(int argc,char** argv){
         RemoteTaskController control("T2",.75);VisualObservation obs;auto cmd=control.Update(obs,1000000);
         check(cmd.v==0&&cmd.w==0&&cmd.state=="OBSERVE","no observation stops");
         check(!cmd.observationUsed,"no image is not counted as control use");
-        obs=o;obs.receivedUs=1001000;cmd=control.Update(obs,1050000);
-        check(cmd.v>0&&cmd.sourceFrameId==o.frameId&&cmd.validUntilUs==1150000,"valid image creates bounded forward command with provenance");
+        obs=o;obs.captureUs=1000000;obs.frameId=1;obs.receivedUs=1001000;cmd=control.Update(obs,1050000);
+        check(cmd.v==0&&cmd.w==0&&cmd.reason=="uncertainty_stop","distant single marker pixel envelope cannot authorize motion");
+        // Controller branch tests below use an explicitly precise observation fixture.
+        // The distant image above is no longer misrepresented as precise.
+        obs.positionErrorM=.04;obs.yawErrorRad=.04;cmd=control.Update(obs,1050000);
+        check(cmd.v>0&&cmd.sourceFrameId==obs.frameId&&cmd.validUntilUs==1150000,"valid image creates bounded forward command with provenance");
         check(cmd.observationUsed,"verified fresh image counted as control use");
         check(control.Update(obs,1200000).observationUsed,"capture deadline equality remains usable");
         check(control.Update(obs,1200001).reason=="observation_expired","deadline uses capture not receive");
@@ -92,6 +100,22 @@ int main(int argc,char** argv){
         obs.x=3.23;check(exitControl.Update(obs,1650001).estimatedComplete,"T1 holds inside narrower exit target");
         obs.x=3.215;check(exitControl.Update(obs,1650002).state=="ALIGN","T1 approach hysteresis avoids chatter");
         obs.x=3.20;check(exitControl.Update(obs,1650003).state=="APPROACH","T1 leaves align when outside 4 cm");
+        VisualReacquisitionGate acquisition;VisualObservation noPrevious, fresh=o;
+        fresh.captureUs=4000000;fresh.frameId=594;fresh.y=-.195858880513;
+        check(!acquisition.Accept(fresh,noPrevious),"isolated recovery estimate is withheld");
+        check(!acquisition.Accept(fresh,noPrevious),"duplicate cannot confirm reacquisition");
+        fresh.captureUs+=3000000;fresh.frameId=690;fresh.y=.238447129292;
+        check(!acquisition.Accept(fresh,noPrevious),"stale pending estimate cannot confirm");
+        fresh.captureUs+=33333;fresh.frameId=691;
+        check(acquisition.Accept(fresh,noPrevious),"distinct timely consistent estimate confirms");
+        auto previous=fresh;fresh.captureUs+=33333;fresh.frameId++;
+        check(acquisition.Accept(fresh,previous),"continuous track has no extra delay");
+        fresh.captureUs+=300000;fresh.frameId++;
+        check(!acquisition.Accept(fresh,previous),"outage requires reacquisition");
+        fresh.captureUs+=33333;fresh.frameId++;fresh.y+=.1;
+        check(!acquisition.Accept(fresh,noPrevious),"inconsistent recovery pair withheld");
+        fresh.captureUs+=33333;fresh.frameId++;
+        check(acquisition.Accept(fresh,noPrevious),"new consistent pair can recover");
         VisualHistoryGate history;obs=o;obs.valid=true;obs.y=0;obs.yaw=0;obs.yawErrorRad=.09;obs.captureUs=2000000;
         check(history.Accept(obs),"history starts without truth");
         obs.captureUs+=33333;obs.y=.01;check(history.Accept(obs),"history allows bounded image jitter");

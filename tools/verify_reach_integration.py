@@ -35,13 +35,17 @@ def write_csv(path, data):
         writer.writeheader(); writer.writerows(data)
 
 
-def controller_audit(commands, observations, recognized, task, width):
+def controller_audit(commands, observations, recognized, task, width, model=None):
     """Recompute the fixed controller using its recorded image inputs only."""
+    version=(model or {}).get("controller", "fixed_observe_approach_align_hold_v2")
+    require(version in ("fixed_observe_approach_align_hold_v2", "fixed_observe_approach_align_hold_v3_time_enclosure"), "unknown controller audit version")
+    temporal=version=="fixed_observe_approach_align_hold_v3_time_enclosure"
     align = False; last_frame = last_capture = 0; stream = 0
     for index, c in enumerate(commands, 1):
         now = int(c['generated_us']); fid = int(c['source_frame_id'])
         require(int(c['sequence']) == index and int(c['valid_until_us']) == now+100000, 'controller sequence/lifetime')
         v = w = distance = margin = 0.; phase = 'OBSERVE'; complete = False
+        propagated=False;position_now=yaw_now=lateral_now=stopping_lateral=0.
         if not fid:
             reason = 'no_image'; align = False
             require(int(c['source_capture_us']) == int(c['source_stream_id']) == 0, 'unobserved image metadata')
@@ -77,14 +81,23 @@ def controller_audit(commands, observations, recognized, task, width):
                     phase = 'APPROACH'; w = max(-.8, min(.8, 1.5*alpha))
                     v = min(.3, .5*distance)*max(0., math.cos(alpha)) if abs(alpha) <= math.pi/6 else 0.
                 error = float(o['position_error_m'])+.3*age+.15*age*age
-                if error > .25 or float(o['yaw_error_rad']) > .3:
+                yaw_now=float(o['yaw_error_rad'])+(.8*age if temporal else 0)
+                heading=min(math.pi/2,abs(yaw)+float(o['yaw_error_rad'])+.8*age)
+                lateral_now=float(o['position_error_m'])+(.3*age+.15*age*age)*math.sin(heading)
+                stopping_lateral=.105*math.sin(min(math.pi/2,abs(yaw)+yaw_now+.8*.6)) if temporal else .105*abs(math.sin(yaw))
+                propagated=True;position_now=error
+                if error > .25 or yaw_now > .3:
                     v = w = 0.; phase = 'OBSERVE'; reason = 'uncertainty_stop'; complete = False
                 else:
                     heading = min(math.pi/2, abs(yaw)+float(o['yaw_error_rad'])+.8*age)
                     lateral = float(o['position_error_m'])+(.3*age+.15*age*age)*math.sin(heading)
-                    margin = width/2-.2-abs(y)-lateral-(.3*.1+.3*.3/(2*.6))*abs(math.sin(yaw))
+                    margin = width/2-.2-abs(y)-lateral-stopping_lateral
                     if task == 'T1' and x < 3.20 and margin < .02:
                         v = 0.; w = max(-.8, min(.8, -1.5*yaw)); reason = 'wall_margin_stop'; complete = False
+        if temporal:
+            require(int(c['uncertainty_propagated'])==int(propagated), 'uncertainty time basis flag')
+            for field,value in [('position_allowance_now_m',position_now),('yaw_allowance_now_rad',yaw_now),('lateral_allowance_now_m',lateral_now),('stopping_lateral_allowance_m',stopping_lateral)]:
+                require(abs(float(c[field])-value)<2e-8, 'time-propagated bound mismatch: '+field)
         require(c['reason'] == reason and c['state'] == phase and int(c['estimated_complete']) == int(complete), 'controller phase/reason differs from image-only replay')
         for field, expected in [('v_m_s', v), ('w_rad_s', w), ('distance_m', distance), ('wall_margin_m', margin)]:
             require(abs(float(c[field])-expected) < 2e-8, 'controller differs from image-only replay: '+field)
@@ -159,7 +172,7 @@ def integration_audit(session, output=None):
     captures = {int(c['frame_id']):c for c in rows(session/'captures.csv')}
     encoded = {int(e['frame_id']):e for e in rows(session/'encoded.csv')}
     require(set(captures) == set(encoded), 'encoder dropped capture silently')
-    controls_checked = controller_audit(commands, observations, recognized, config['task'], config['world']['corridor_width_m'])
+    controls_checked = controller_audit(commands, observations, recognized, config['task'], config['world']['corridor_width_m'], read(session/'visual_model.json'))
     motion = world_audit(session, config, applications, states)
     packets = defaultdict(Counter); delivered = defaultdict(list)
     uplink = rows(session/'uplink_link.csv'); arrivals = {r['packet_id']:r for r in uplink if r['event'] in ('admitted','tail_drop')}

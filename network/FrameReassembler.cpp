@@ -3,6 +3,8 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <chrono>
+#include <stdexcept>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -81,6 +83,49 @@ namespace net {
         : stats_(stats) {
     }
 
+    uint64_t FrameReassembler::CommonNow() const {
+        if(commonClock_)return commonClock_();
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void FrameReassembler::SetComparisonCommon(bool enabled,CommonObserver observer,std::function<uint64_t()> clock) {
+        std::lock_guard lock(mutex_);
+        if(!pendingFrames_.empty())throw std::logic_error("comparison contract requires empty reassembler");
+        comparisonCommon_=enabled;commonObserver_=std::move(observer);commonClock_=std::move(clock);
+        if(enabled)h264CaptureRecoveryWindowUs_=190000;
+        commonReserved_=commonPeak_=0;commonTombstones_.clear();commonBlockedUntil_=0;
+    }
+    void FrameReassembler::CommonSnapshot(CommonEvent& e) const {
+        e.frames=pendingFrames_.size();e.reservedBytes=commonReserved_;e.peakReservedBytes=commonPeak_;
+        e.tombstones=commonTombstones_.size();
+        for(const auto& [key,f]:pendingFrames_){
+            e.metadataBytes+=sizeof(PendingFrame)+f.chunks.capacity()*sizeof(std::vector<uint8_t>)+
+                f.received.capacity()/8+f.fecParityGroups.capacity()*sizeof(FecParityGroup);
+            for(const auto& c:f.chunks){e.payloadBytes+=c.size();e.payloadCapacity+=c.capacity();}
+            for(const auto& g:f.fecParityGroups){e.payloadBytes+=g.parity.size();e.payloadCapacity+=g.parity.capacity();}
+        }
+    }
+    void FrameReassembler::CommonRemember(uint64_t key,uint64_t now) {
+        // Never evict a live tombstone. Saturation fails closed for new frames.
+        for(auto it=commonTombstones_.begin();it!=commonTombstones_.end();)
+            if(now>=it->second)it=commonTombstones_.erase(it);else ++it;
+        const auto until=now+190000;
+        if(commonTombstones_.size()<4096||commonTombstones_.count(key))commonTombstones_[key]=until;
+        else commonBlockedUntil_=(std::max)(commonBlockedUntil_,until);
+    }
+    void FrameReassembler::CommonRelease(const PendingFrame& f,const char* reason,uint64_t now) {
+        if(!comparisonCommon_||!f.reservation)return;
+        commonReserved_-=f.reservation;
+        if(commonObserver_){CommonEvent e;e.event="release";e.outcome=reason;e.eventUs=now;
+            e.streamId=f.streamId;e.frameId=f.frameId;e.deadlineUs=f.recoveryExpireTimeUs;
+            CommonSnapshot(e);commonObserver_(e);}
+    }
+    bool FrameReassembler::CommonExpired(PendingFrame& f,uint64_t now) {
+        if(!comparisonCommon_)return false;
+        UpdateCaptureDeadline(f);
+        return now>=f.recoveryExpireTimeUs;
+    }
+
     void FrameReassembler::SetStats(NetworkStats* stats) {
         std::lock_guard<std::mutex> lock(mutex_);
         stats_ = stats;
@@ -111,6 +156,10 @@ namespace net {
 
         ParsedDataPacket parsed{};
         if (!TryParseDataPacket(packetData, packetSize, parsed)) {
+            std::lock_guard lock(mutex_);
+            if(comparisonCommon_&&commonObserver_){CommonEvent e;e.outcome="parse_rejected";
+                e.packetBytes=packetSize;e.recvReturnUs=receiveTimeUs;e.applyBeginUs=e.eventUs=CommonNow();
+                CommonSnapshot(e);commonObserver_(e);}
             return std::nullopt;
         }
 
@@ -120,13 +169,54 @@ namespace net {
 
         std::lock_guard<std::mutex> lock(mutex_);
 
+        const uint64_t recvReturnUs=receiveTimeUs;
+        if(comparisonCommon_)receiveTimeUs=CommonNow(); // sample AFTER acquiring the frame lock
+        CommonEvent audit;audit.streamId=parsed.streamId;audit.frameId=parsed.frameId;
+        audit.sequence=parsed.sequence;audit.flags=parsed.flags;audit.chunkIndex=parsed.chunkIndex;audit.chunkCount=parsed.chunkCount;
+        audit.fec=parsed.isFec;audit.packetBytes=packetSize;audit.recvReturnUs=recvReturnUs;
+        audit.applyBeginUs=receiveTimeUs;
+        struct AuditExit {std::function<void()> done;~AuditExit(){done();}} auditExit{[&]{
+            if(comparisonCommon_&&commonObserver_){audit.eventUs=CommonNow();CommonSnapshot(audit);commonObserver_(audit);}
+        }};
         TrackRnvpSequence(parsed);
         CleanupOldFrames(receiveTimeUs);
 
         const uint64_t frameKey = MakeFrameKey(parsed.streamId, parsed.frameId);
+        if(comparisonCommon_){
+            for(auto it=commonTombstones_.begin();it!=commonTombstones_.end();)
+                if(receiveTimeUs>=it->second)it=commonTombstones_.erase(it);else ++it;
+            if(commonTombstones_.count(frameKey)&&!FindRetiredFrame(frameKey)){audit.outcome="terminal_history";return std::nullopt;}
+            // Admission validation precedes vector allocation. This contract is H264/RNVP only.
+            const bool invalid=!parsed.isRnvp||parsed.codecType!=CodecType::H264||
+                !parsed.chunkCount||parsed.chunkCount>656||parsed.chunkIndex>=parsed.chunkCount||
+                parsed.payloadSize>1200||parsed.sendTimeUs>recvReturnUs;
+            if(invalid){
+                audit.outcome="invalid_contract_packet";
+                const auto old=pendingFrames_.find(frameKey);
+                if(old!=pendingFrames_.end()){
+                    RetireFrame(frameKey,old->second,RetiredFrameOutcome::Rejected,receiveTimeUs);
+                    pendingFrames_.erase(old);
+                }else CommonRemember(frameKey,receiveTimeUs);
+                return std::nullopt;
+            }
+            if(!pendingFrames_.count(frameKey)){
+                uint64_t base=parsed.sendTimeUs?parsed.sendTimeUs:recvReturnUs;
+                if(!parsed.isFec&&parsed.chunkIndex==0&&parsed.payloadSize>=kH264AccessUnitPayloadHeaderV3Size){
+                    const auto capture=ReadU64BE(parsed.payload+40);
+                    if(ReadU32BE(parsed.payload)==kH264AccessUnitPayloadMagicV3&&ReadU32BE(parsed.payload+4)==parsed.frameId&&capture&&capture<=base){base=capture;audit.captureKnown=true;}
+                }
+                audit.deadlineUs=base+190000;
+                if(receiveTimeUs>=audit.deadlineUs){audit.outcome="admission_deadline";CommonRemember(frameKey,receiveTimeUs);return std::nullopt;}
+                const size_t charge=2ull*parsed.chunkCount*1200;
+                const char* rejection=receiveTimeUs<commonBlockedUntil_?"history_capacity":
+                    pendingFrames_.size()>=16?"frame_capacity":commonReserved_+charge>8388608?"byte_capacity":nullptr;
+                if(rejection){audit.outcome=rejection;CommonRemember(frameKey,receiveTimeUs);return std::nullopt;}
+            }
+        }
 
         if (const RetiredFrameRecord* retired =
                 FindRetiredFrame(frameKey)) {
+            audit.outcome="retired";
             if (parsed.isRetransmit) {
                 EmitRetiredFrameRetransmitOutcome(
                     *retired,
@@ -194,9 +284,16 @@ namespace net {
 
             frame.chunks.resize(parsed.chunkCount);
             frame.received.resize(parsed.chunkCount, false);
+            if(comparisonCommon_){
+                frame.fecParityGroups.reserve(parsed.chunkCount);
+                frame.reservation=2ull*parsed.chunkCount*1200;commonReserved_+=frame.reservation;
+                commonPeak_=(std::max)(commonPeak_,commonReserved_);
+                if(commonObserver_){CommonEvent e=audit;e.event="reserve";e.eventUs=receiveTimeUs;
+                    CommonSnapshot(e);commonObserver_(e);}
+            }
         }
 
-        if (frame.chunkCount != parsed.chunkCount) {
+        if (frame.chunkCount != parsed.chunkCount || (comparisonCommon_ && frame.codecType!=parsed.codecType)) {
             EmitFrameRecoveryOutcome(
                 frame,
                 "chunk-count-mismatch",
@@ -207,12 +304,28 @@ namespace net {
                 stats_->OnDroppedFrame();
             }
 
+            audit.outcome="chunk_count_mismatch";
+            if(comparisonCommon_)RetireFrame(frameKey,frame,RetiredFrameOutcome::Rejected,receiveTimeUs);
             pendingFrames_.erase(frameKey);
             return std::nullopt;
         }
 
+        auto rejectExpired=[&](const char* reason){
+            if(!comparisonCommon_)return false;
+            const auto now=CommonNow();const bool expired=CommonExpired(frame,now);
+            if(std::strcmp(reason,"publication_deadline")==0)audit.publishCheckUs=now;
+            audit.deadlineUs=frame.recoveryExpireTimeUs;audit.captureKnown=frame.captureTimeKnown;
+            if(!expired)return false;
+            audit.outcome=reason;
+            EmitFrameRecoveryOutcome(frame,reason,"expired",frame.chunkCount-frame.receivedCount,now);
+            RetireFrame(frameKey,frame,RetiredFrameOutcome::Expired,now);pendingFrames_.erase(frameKey);
+            if(outAckInfo)*outAckInfo={};return true;
+        };
+        if(rejectExpired("apply_deadline"))return std::nullopt;
         if (parsed.isFec) {
+            audit.outcome="fec_ignored";
             if (StoreFecParity(frame, parsed)) {
+                audit.outcome="fec_stored";
                 frame.fecParityPackets++;
                 if (stats_) {
                     stats_->OnFecParityPacket();
@@ -241,12 +354,16 @@ namespace net {
                     receiveTimeUs);
             }
 
+            if(rejectExpired("post_recovery_deadline"))return std::nullopt;
             if (outAckInfo && parsed.isRnvp) {
                 *outAckInfo = BuildAckInfoFromPendingFrame(frame);
             }
 
             if (frame.receivedCount == frame.chunkCount) {
                 auto completed = TryBuildFrame(frame, receiveTimeUs);
+                if(rejectExpired("publication_deadline"))return std::nullopt;
+                audit.outcome=completed?"completed":"invalid_au";
+                if(!completed&&comparisonCommon_&&outAckInfo)*outAckInfo={};
 
                 if (frame.nackSent && completed && stats_) {
                     stats_->OnDeadlineNackRecoveredFrame();
@@ -287,6 +404,7 @@ namespace net {
         frame.lastPacketChunkIndex = parsed.chunkIndex;
 
         if (frame.received[parsed.chunkIndex]) {
+            audit.outcome="duplicate";
             if (parsed.isRetransmit) {
                 frame.retransmitDuplicatePackets++;
                 frame.lastRetransmitSequence = parsed.sequence;
@@ -341,6 +459,7 @@ namespace net {
                 parsed.isEmergencyRepair);
         }
 
+        audit.outcome="data_stored";
         frame.chunks[parsed.chunkIndex].assign(
             parsed.payload,
             parsed.payload + parsed.payloadSize
@@ -366,12 +485,16 @@ namespace net {
                 receiveTimeUs);
         }
 
+        if(rejectExpired("post_recovery_deadline"))return std::nullopt;
         if (outAckInfo && parsed.isRnvp) {
             *outAckInfo = BuildAckInfoFromPendingFrame(frame);
         }
 
         if (frame.receivedCount == frame.chunkCount) {
             auto completed = TryBuildFrame(frame, receiveTimeUs);
+                if(rejectExpired("publication_deadline"))return std::nullopt;
+                audit.outcome=completed?"completed":"invalid_au";
+                if(!completed&&comparisonCommon_&&outAckInfo)*outAckInfo={};
 
             if (frame.nackSent && completed && stats_) {
                 stats_->OnDeadlineNackRecoveredFrame();
@@ -443,6 +566,7 @@ namespace net {
         FrameRecoveryActions actions;
 
         std::lock_guard<std::mutex> lock(mutex_);
+        if(comparisonCommon_)nowUs=CommonNow();
 
         CleanupOldFrames(nowUs);
 
@@ -463,6 +587,8 @@ namespace net {
                 frame.chunkCount >= kH264LargeAuChunkThreshold;
             const bool protectedH264Frame =
                 h264Frame && (frame.keyFrame || largeH264Frame);
+            const bool capturePolicy=h264Frame&&h264CaptureRecoveryWindowUs_!=0;
+            const bool passiveIdr=capturePolicy&&frame.keyFrame&&h264IdrPassiveCompletion_;
 
             uint64_t effectiveRecoveryExpireUs = recoveryExpireUs;
             if (h264Frame && !protectedH264Frame) {
@@ -487,6 +613,7 @@ namespace net {
                 frame.recoveryExpireTimeUs =
                     recoveryBaseTimeUs + effectiveRecoveryExpireUs;
             }
+            if(capturePolicy) UpdateCaptureDeadline(frame);
 
             const bool keyH264Frame = frame.keyFrame && h264Frame;
             const uint32_t effectiveMaxNacksPerFrame =
@@ -539,7 +666,7 @@ namespace net {
 
             bool expiredByLifetime =
                 nowUs >= frame.recoveryExpireTimeUs;
-            if (expiredByLifetime &&
+            if (expiredByLifetime && !capturePolicy &&
                 smallMissingH264KeyFrame &&
                 frame.keySmallMissingDeadlineRescueCount <
                     kH264KeySmallMissingMaxDeadlineRescues &&
@@ -575,7 +702,7 @@ namespace net {
                 ? frame.recoveryExpireTimeUs - nowUs
                 : 0;
             const bool lastChanceTinyKeyRepair =
-                H264KeyTinyLastChanceEnabled() &&
+                !passiveIdr && H264KeyTinyLastChanceEnabled() &&
                 !expiredByLifetime &&
                 notEnoughRecoverySlack &&
                 tinyMissingH264KeyFrame &&
@@ -620,7 +747,8 @@ namespace net {
                 continue;
             }
 
-            if (expiredByLifetime || notEnoughRecoverySlack) {
+            const bool passiveDelta=DeltaRequestsStopped(frame,nowUs,minRecoverySlackUs);
+            if (expiredByLifetime || (notEnoughRecoverySlack&&!passiveIdr&&!passiveDelta)) {
                 const FrameAckInfo expiredInfo =
                     pendingAckInfo;
 
@@ -666,6 +794,25 @@ namespace net {
                 continue;
             }
 
+            // Too late for a new round trip is not too late for an original
+            // fragment already in flight. Keep only to the same hard deadline.
+            if(passiveDelta){++it;continue;}
+            if(passiveIdr&&notEnoughRecoverySlack){
+                if(!frame.passiveWaitLogged){
+                    EmitFrameRecoveryOutcome(frame,"idr-passive-wait","pending",pendingAckInfo.missingChunkCount,nowUs);
+                    frame.passiveWaitLogged=true;
+                }
+                ++it;continue;
+            }
+            // Holding requests must not retire fragments or consume retry slots.
+            // Expiration and passive retention above remain independent.
+            if(capturePolicy&&h264RequireCaptureForMissingAck_&&!frame.captureTimeKnown){
+                if(!frame.captureRequestHeldLogged){
+                    EmitFrameRecoveryOutcome(frame,"missing-request-held-capture-unknown","pending",pendingAckInfo.missingChunkCount,nowUs);
+                    frame.captureRequestHeldLogged=true;
+                }
+                ++it;continue;
+            }
             if (frame.nackCount >= effectiveMaxNacksPerFrame ||
                 nowUs <= frame.firstReceiveTimeUs ||
                 nowUs - frame.firstReceiveTimeUs < effectiveNackDeadlineUs) {
@@ -762,6 +909,10 @@ namespace net {
                     nowUs,
                     minRecoverySlackUs,
                     requestedChunkBudget)) {
+                if(DeltaPassiveEligible(frame)){
+                    EnterDeltaPassive(frame,"predicted_too_late",nowUs);
+                    ++it;continue;
+                }
                 actions.suppressedFrameCount++;
                 actions.suppressedMissingChunkCount +=
                     ackInfo.missingChunkCount;
@@ -856,7 +1007,12 @@ namespace net {
     void FrameReassembler::Clear() {
         std::lock_guard<std::mutex> lock(mutex_);
 
+        if(comparisonCommon_){const auto now=CommonNow();
+            for(const auto& [key,f]:pendingFrames_)CommonRelease(f,"clear",now);
+            commonTombstones_.clear();commonBlockedUntil_=0;
+        }
         pendingFrames_.clear();
+        if(comparisonCommon_&&commonObserver_){CommonEvent e;e.event="clear";e.eventUs=CommonNow();CommonSnapshot(e);commonObserver_(e);}
         recentlyCompletedFrames_.clear();
         recentlyCompletedFrameSet_.clear();
         retiredFrames_.clear();
@@ -867,6 +1023,81 @@ namespace net {
         pendingMissingRnvpSequences_.clear();
     }
 
+    void FrameReassembler::UpdateCaptureDeadline(PendingFrame& frame) const {
+        // Until chunk zero arrives, send time is only an upper bound on
+        // capture time. Tighten when the received V3 header is available;
+        // never infer the capture time from simulator truth.
+        uint64_t base=frame.sendTimeUs?frame.sendTimeUs:frame.firstReceiveTimeUs;
+        frame.captureTimeKnown=false;
+        if(!frame.chunks.empty()&&frame.received[0]&&frame.chunks[0].size()>=kH264AccessUnitPayloadHeaderV3Size){
+            // The full-AU decoder rejects partial payloads. Read only
+            // the fixed V3 timing fields here; CRC/NAL checks still run
+            // on the completed AU before it can reach the decoder.
+            const auto* header=frame.chunks[0].data();
+            const auto capture=ReadU64BE(header+40);
+            if(ReadU32BE(header)==kH264AccessUnitPayloadMagicV3&&ReadU32BE(header+4)==frame.frameId&&capture>0&&capture<=base){
+                base=capture;
+                frame.captureTimeKnown=true;
+            }
+        }
+        const uint64_t window=comparisonCommon_?190000:frame.keyFrame&&h264IdrReferenceWindowUs_?
+            h264IdrReferenceWindowUs_:h264CaptureRecoveryWindowUs_;
+        frame.recoveryExpireTimeUs=base+window;
+    }
+
+    bool FrameReassembler::DeltaPassiveEligible(const PendingFrame& frame) const {
+        return comparisonCommon_&&h264DeltaPassiveCompletion_&&h264CaptureRecoveryWindowUs_&&
+            frame.codecType==CodecType::H264&&!frame.keyFrame&&frame.captureTimeKnown;
+    }
+
+    void FrameReassembler::EnterDeltaPassive(PendingFrame& frame,const char* reason,uint64_t nowUs) {
+        if(frame.deltaPassive||!DeltaPassiveEligible(frame)||nowUs>=frame.recoveryExpireTimeUs)return;
+        frame.deltaPassive=true;
+        // Waiting does not consume a NACK attempt, expire the frame, or request an IDR.
+        EmitFrameRecoveryOutcome(frame,"delta-passive-enter",reason,frame.chunkCount-frame.receivedCount,nowUs);
+        if(commonObserver_){
+            CommonEvent e;e.event="delta_passive_enter";e.outcome=reason;e.eventUs=nowUs;
+            e.streamId=frame.streamId;e.frameId=frame.frameId;e.chunkCount=frame.chunkCount;
+            e.captureKnown=frame.captureTimeKnown;e.deadlineUs=frame.recoveryExpireTimeUs;
+            CommonSnapshot(e);commonObserver_(e);
+        }
+    }
+
+    bool FrameReassembler::DeltaRequestsStopped(PendingFrame& frame,uint64_t nowUs,uint64_t minSlackUs) {
+        if(!DeltaPassiveEligible(frame))return false;
+        if(nowUs>=frame.recoveryExpireTimeUs)return true; // Hard expiry remains the caller's responsibility.
+        if(frame.recoveryExpireTimeUs-nowUs<=(std::max)(minSlackUs,uint64_t{12000}))
+            EnterDeltaPassive(frame,"request_slack",nowUs);
+        return frame.deltaPassive;
+    }
+
+    bool FrameReassembler::ApproveMissingAck(FrameAckInfo& info,uint64_t nowUs,uint64_t minSlackUs) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(comparisonCommon_)nowUs=CommonNow();
+        if(!info.valid)return false;
+        if(!info.missingChunkCount||!h264CaptureRecoveryWindowUs_||info.codecType!=CodecType::H264)return true;
+        auto it=pendingFrames_.find(MakeFrameKey(info.streamId,info.frameId));
+        if(it==pendingFrames_.end())return false; // retired/completed since collection
+        auto& frame=it->second;
+        UpdateCaptureDeadline(frame); // also valid before the first recovery timer tick
+        info=BuildAckInfoFromPendingFrame(frame);
+        if(!info.missingChunkCount)return false;
+        if(DeltaRequestsStopped(frame,nowUs,minSlackUs)){
+            EmitFrameRecoveryOutcome(frame,"missing-ack-suppressed-delta-passive","pending",info.missingChunkCount,nowUs);
+            return false;
+        }
+        if(h264RequireCaptureForMissingAck_&&!frame.captureTimeKnown){
+            EmitFrameRecoveryOutcome(frame,"missing-ack-held-capture-unknown","pending",info.missingChunkCount,nowUs);
+            return false;
+        }
+        if(nowUs>=frame.recoveryExpireTimeUs||frame.recoveryExpireTimeUs-nowUs<=minSlackUs){
+            EmitFrameRecoveryOutcome(frame,"missing-ack-suppressed-deadline","pending",info.missingChunkCount,nowUs);
+            return false;
+        }
+        EmitFrameRecoveryOutcome(frame,"missing-ack-approved-deadline","pending",info.missingChunkCount,nowUs);
+        return true;
+    }
+
     bool FrameReassembler::RefreshNackAckInfo(
         const FrameAckInfo& candidate,
         uint64_t nowUs,
@@ -874,6 +1105,7 @@ namespace net {
         FrameAckInfo& outAckInfo
     ) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if(comparisonCommon_)nowUs=CommonNow();
 
         const uint64_t frameKey =
             MakeFrameKey(candidate.streamId, candidate.frameId);
@@ -892,7 +1124,19 @@ namespace net {
         }
 
         PendingFrame& frame = pending->second;
+        if(comparisonCommon_)UpdateCaptureDeadline(frame);
         outAckInfo = BuildAckInfoFromPendingFrame(frame);
+        if(DeltaRequestsStopped(frame,nowUs,minRecoverySlackUs)){
+            EmitFrameRecoveryOutcome(frame,"nack-suppressed-preflight-delta-passive","pending",outAckInfo.missingChunkCount,nowUs);
+            return false;
+        }
+        // A candidate collected earlier may cross the cutoff before ACK dispatch.
+        if(h264CaptureRecoveryWindowUs_&&h264IdrPassiveCompletion_&&frame.codecType==CodecType::H264&&frame.keyFrame&&
+            frame.recoveryExpireTimeUs&&
+            (nowUs>=frame.recoveryExpireTimeUs||frame.recoveryExpireTimeUs-nowUs<=minRecoverySlackUs)){
+            EmitFrameRecoveryOutcome(frame,"nack-suppressed-preflight-passive","pending",outAckInfo.missingChunkCount,nowUs);
+            return false;
+        }
         if (!outAckInfo.valid || outAckInfo.missingChunkCount == 0) {
             if (stats_) {
                 stats_->OnNackSuppressed(
@@ -1118,6 +1362,9 @@ namespace net {
             return std::nullopt;
         }
 
+        if(comparisonCommon_&&commonObserver_){CommonEvent e;e.event="au_built";e.eventUs=CommonNow();
+            e.streamId=frame.streamId;e.frameId=frame.frameId;e.auCapacity=completed.data.capacity();
+            CommonSnapshot(e);commonObserver_(e);}
         return completed;
     }
 
@@ -1231,6 +1478,10 @@ namespace net {
             return false;
         }
 
+        if(comparisonCommon_){
+            if(frame.fecFramePayloadBytes&&frame.fecFramePayloadBytes!=packet.fecFramePayloadBytes)return false;
+            for(const auto& g:frame.fecParityGroups)if(g.startChunkIndex==packet.chunkIndex)return false;
+        }
         frame.fecFramePayloadBytes = packet.fecFramePayloadBytes;
         FecParityGroup group{};
         group.startChunkIndex = packet.chunkIndex;
@@ -1405,6 +1656,10 @@ namespace net {
         RetiredFrameOutcome outcome,
         uint64_t eventTimeUs
     ) {
+        if(comparisonCommon_){
+            CommonRemember(frameKey,eventTimeUs);
+            CommonRelease(frame,outcome==RetiredFrameOutcome::Completed?"completed":outcome==RetiredFrameOutcome::Expired?"expired":"rejected",eventTimeUs);
+        }
         RetireFrame(frameKey);
         TrackRetiredFrame(frameKey, frame, outcome, eventTimeUs);
     }

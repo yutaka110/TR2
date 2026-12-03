@@ -1,11 +1,14 @@
 #define NOMINMAX
 #include "ReachFoundation.h"
 #include "ReachRobotVideo.h"
+#include "ReachLivePanel.h"
 #include "ReachCommandUdp.h"
 #include "ReachBudgetTransport.h"
 #include "ReachStateFeedbackUdp.h"
+#include "../network/DiagnosticJournal.h"
 #include "../application/ReachReportNavigation.h"
 #include <Windows.h>
+#include "ReachExecutionContext.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -79,7 +82,7 @@ struct Dashboard {
     MotionCommand command;
     bool commandUdp=false;
     bool boundedLink=false;
-    std::wstring linkCaption;
+    std::wstring linkCaption,liveSettings;
     CommandApplication applied;
 };
 void ReturnToLegacy(HWND window,Dashboard& state){
@@ -111,6 +114,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wparam,LPARAM lparam
         return 0;
     }
     if(message==WM_COMMAND&&LOWORD(wparam)==4102&&HIWORD(wparam)==BN_CLICKED&&state){ReturnToLegacy(window,*state);return 0;}
+    if(message==WM_TIMER&&state&&state->robot){InvalidateRect(window,nullptr,FALSE);return 0;}
     if(message==WM_ERASEBKGND) return 1;
     if(message==WM_PAINT&&state) {
         ++state->paints;
@@ -124,50 +128,43 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wparam,LPARAM lparam
             Label(buffer,36,21,1000,40,L"Reach-RT  /  Robot & Video Lab",30,RGB(255,255,255),true);
             Label(buffer,38,72,1040,36,state->boundedLink?state->linkCaption:state->commandUdp?L"G1-05   映像 → 認識 → 指令UDP → 期限監視・制動":state->visual?L"G1-04   受信画像から認識・制御 ／ 既知マーカー・平面移動":L"G1-02 / 03   仮想ロボット・実映像通信・撮影時刻の照合",21,RGB(190,216,240));
             Label(buffer,36,146,640,30,L"受信映像  —  H.264 / RNVP / UDP / 復号",20,RGB(24,46,70),true);
-            Fill(buffer,{36,188,676,548},RGB(25,36,47));
+            Fill(buffer,{36,188,516,458},RGB(25,36,47));
             if(!state->video.bgra.empty()) {
                 BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=640;
                 info.bmiHeader.biHeight=-360;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-                StretchDIBits(buffer,36,188,640,360,0,0,640,360,state->video.bgra.data(),&info,DIB_RGB_COLORS,SRCCOPY);
-                if(state->visual&&state->video.observation.valid){
+                StretchDIBits(buffer,36,188,480,270,0,0,640,360,state->video.bgra.data(),&info,DIB_RGB_COLORS,SRCCOPY);
+                if(state->visual&&state->video.observation.valid&&state->video.observation.frameId==state->video.frameId){
                     HPEN pen=CreatePen(PS_SOLID,2,RGB(40,230,120));auto oldPen=SelectObject(buffer,pen);
                     const auto& corners=state->video.observation.corners;
-                    MoveToEx(buffer,36+int(corners[3].u),188+int(corners[3].v),nullptr);
-                    for(auto corner:corners)LineTo(buffer,36+int(corner.u),188+int(corner.v));
+                    MoveToEx(buffer,36+int(corners[3].u*.75),188+int(corners[3].v*.75),nullptr);
+                    for(auto corner:corners)LineTo(buffer,36+int(corner.u*.75),188+int(corner.v*.75));
                     SelectObject(buffer,oldPen);DeleteObject(pen);
                 }
-            } else Label(buffer,100,345,520,45,L"コーデックの出力を待っています",22,RGB(255,255,255));
-            Fill(buffer,{702,188,client.right-36,548},RGB(255,255,255));
-            Label(buffer,724,205,340,32,L"観測用マップ（真値）",20,RGB(24,46,70),true);
-            Fill(buffer,{727,262,1066,338},RGB(233,239,245));
+            } else Label(buffer,60,310,440,45,L"コーデックの出力を待っています",22,RGB(255,255,255));
+            Fill(buffer,{552,188,client.right-36,458},RGB(255,255,255));
+            Label(buffer,574,205,490,32,L"観測用マップ（真値）",20,RGB(24,46,70),true);
+            Fill(buffer,{577,262,1046,338},RGB(233,239,245));
             if(state->task==L"T1") {
                 const int half=static_cast<int>(state->corridorWidth*40);
-                Fill(buffer,{727,298-half,967,302-half},RGB(78,103,126));Fill(buffer,{727,298+half,967,302+half},RGB(78,103,126));
+                Fill(buffer,{577,298-half,897,302-half},RGB(78,103,126));Fill(buffer,{577,298+half,897,302+half},RGB(78,103,126));
             }
-            const int rx=727+static_cast<int>(state->truth.x*80),ry=300-static_cast<int>(state->truth.y*80);
+            const int rx=577+static_cast<int>(state->truth.x*80),ry=300-static_cast<int>(state->truth.y*80);
             HBRUSH robotBrush=CreateSolidBrush(state->truth.collision?RGB(200,50,40):RGB(30,115,205));
             auto priorBrush=SelectObject(buffer,robotBrush);Ellipse(buffer,rx-16,ry-16,rx+16,ry+16);
             SelectObject(buffer,priorBrush);DeleteObject(robotBrush);
             MoveToEx(buffer,rx,ry,nullptr);LineTo(buffer,rx+static_cast<int>(26*cos(state->truth.yaw)),ry-static_cast<int>(26*sin(state->truth.yaw)));
             wchar_t pose[180];swprintf_s(pose,L"x %.2f m   y %.2f m\n速度 %.2f m/s   接触 %s",state->truth.x,state->truth.y,state->truth.v,state->truth.collision?L"あり":L"なし");
-            Label(buffer,724,353,340,68,pose,18,RGB(45,70,94));
-            Label(buffer,724,432,340,28,L"復号ID  "+std::to_wstring(state->video.frameId),22,RGB(24,46,70),true);
-            Label(buffer,724,473,340,50,L"撮影→復号  "+std::to_wstring(static_cast<int>(state->video.ageMs))+L" ms\n画像番号・PTS照合  "+std::to_wstring(state->video.matched)+L" / "+std::to_wstring(state->video.decoded),18,RGB(24,112,86));
-            Label(buffer,36,563,1040,36,L"撮影 "+std::to_wstring(state->video.captured)+L"   符号化 "+std::to_wstring(state->video.encoded)+L"   復号 "+std::to_wstring(state->video.decoded)+L"   不一致 "+std::to_wstring(state->video.errors)+L"     "+state->state,20,RGB(24,46,70),true);
-            if(state->visual){
-                const auto& c=state->command;const auto& o=state->video.observation;
-                wchar_t text[300];swprintf_s(text,L"%s / %s   指令 v %.2f m/s  ω %.2f rad/s   使用画像 #%u（%.0f ms）\n画像推定 x %.2f / y %.2f m  yaw %.1f° ／ %s  ※指令はローカル接続。UDP化はG1-05",
-                    Wide(c.state).c_str(),Wide(c.reason).c_str(),c.v,c.w,c.sourceFrameId,c.ageMs,o.x,o.y,o.yaw*180/3.141592653589793,Wide(o.reason).c_str());
-                Label(buffer,36,605,1040,55,text,17,RGB(38,84,109));
-                if(state->commandUdp){
-                    Fill(buffer,{36,605,1100,660},RGB(241,245,250));
-                    const auto& a=state->applied;
-                    swprintf_s(text,L"生成 #%llu  v %.2f / ω %.2f  → UDP受信 #%llu   %s\n実適用 v %.2f m/s / ω %.2f rad/s　使用画像 #%u ／ 指令期限100 ms・通信断監視250 ms",
-                        c.sequence,c.v,c.w,a.command.sequence,Wide(a.reason).c_str(),a.command.v,a.command.w,a.command.sourceFrameId);
-                    Label(buffer,36,605,1040,55,text,17,RGB(38,84,109));
-                }
-            }else Label(buffer,36,605,1040,55,L"接続検証：12秒まで前進、以後は制動。画像による自動制御は次のG1-04です。\n上端の白黒帯は画像IDの検証用です。マップの真値は制御に渡しません。",17,RGB(78,100,121));
-            Label(buffer,36,660,1040,28,L"保存先（下の欄で全文を選択・コピーできます）",15,RGB(84,104,126));
+            Label(buffer,574,346,490,60,pose,18,RGB(45,70,94));
+            Label(buffer,574,409,490,28,L"表示画像ID  "+std::to_wstring(state->video.frameId),22,RGB(24,46,70),true);
+            Label(buffer,574,437,490,22,L"マップは説明用。真値は制御に渡しません。",14,RGB(78,100,121));
+            Label(buffer,38,108,1040,18,state->liveSettings,14,RGB(190,216,240));
+            const auto displayNow=MonotonicUs();
+            DrawLivePipeline(buffer,state->video.pipeline,displayNow,state->video.displayedCaptureUs,state->completed,state->video.snapshotUs);
+            const auto& c=state->command;const auto& a=state->applied;
+            wchar_t commandLine[300];
+            swprintf_s(commandLine,L"%s  生成 #%llu v %.2f / ω %.2f → UDP適用 #%llu v %.2f / ω %.2f  [%s]  |  %llu / %llu 秒",
+                Wide(c.state).c_str(),c.sequence,c.v,c.w,a.command.sequence,a.command.v,a.command.w,LiveReason(a.reason).c_str(),state->elapsedUs/1000000,state->durationUs/1000000);
+            Label(buffer,36,666,1040,22,state->commandUdp?commandLine:L"制御指令はこのステージではUDP未接続",15,RGB(38,84,109));
             BitBlt(dc,0,0,client.right,client.bottom,buffer,0,0,SRCCOPY);
             SelectObject(buffer,old);DeleteObject(bitmap);DeleteDC(buffer);EndPaint(window,&paint);return 0;
         }
@@ -228,6 +225,7 @@ HWND CreateResearchWindow(Dashboard& state,const FoundationConfig& config){
     HWND pathEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",state.directory.c_str(),WS_CHILD|WS_VISIBLE|ES_READONLY|ES_AUTOHSCROLL,
         36,690,1040,25,window,nullptr,wc.hInstance,nullptr);
     SendMessageW(pathEdit,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE);
+    if(state.robot)SetTimer(window,4103,200,nullptr); // Refresh age even when no new image/snapshot arrives.
     ShowWindow(window,SW_SHOW); UpdateWindow(window);
     return window;
 }
@@ -280,6 +278,7 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
     const auto mode=Env(L"TR2_RESEARCH_MODE");
     if(mode.empty()||mode==L"legacy") return false;
     std::unique_ptr<ResearchSession> session;
+    net::DiagnosticScope diagnostics;
     HWND window=nullptr;
     bool headless=true;
     uint64_t recordedPhysics=0,recordedCamera=0,recordedControl=0;
@@ -293,11 +292,25 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
         const auto length=GetModuleFileNameW(nullptr,executable,32768);
         if(length==0||length>=32768) throw std::runtime_error("executable path unavailable");
         session=std::make_unique<ResearchSession>(config,outputEnv.empty()?L"artifacts/reach_rt/runs":outputEnv,executable,headless);
+        const auto context=ReadExecutionContext();
+        {
+            std::ofstream out(session->Directory()/"execution_context.json");
+            out.exceptions(std::ios::badbit|std::ios::failbit);
+            out<<"{\"version\":\"desktop_media_v1\",\"app_container\":"<<(context.appContainer?"true":"false")
+               <<",\"query_error\":"<<context.error<<",\"video_supported\":"<<(context.AllowsVideo()?"true":"false")<<"}";
+        }
+        if(config.stage!="foundation"&&!context.AllowsVideo())
+            throw std::runtime_error(context.error?"execution context query failed; video was not started":
+                "unsupported AppContainer context: start Reach-RT video from Visual Studio or an ordinary desktop user process; administrator rights are not required");
+        diagnostics.Start();
         Dashboard state;state.navigation=navigation;state.id=Wide(session->Id());state.task=Wide(config.task);state.directory=session->Directory().wstring();
         std::unique_ptr<LiveDashboard> liveUi;
         if(navigation)session->Event("interactive_live_view","Visual Studio same-process demo; not frozen performance evidence");
         state.boundedLink=config.boundedLink;
         state.durationUs=config.durationUs;
+        state.liveSettings=L"通常画像待機 "+std::wstring(config.deltaPassiveCompletion?L"ON":L"OFF")+
+            L"  / 共通計測 "+std::wstring(config.receiverComparisonCommon?L"ON":L"OFF")+
+            L"  / 回復190 ms・制御200 ms  / 各欄は独立した直近画像（同一画像の進捗率ではありません）";
         state.robot=config.stage!="foundation";
         state.visual=config.HasVisualControl();
         state.commandUdp=config.stage=="command_udp";
@@ -313,7 +326,7 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
         BufferedLog worldLog,commandLog,captureEvaluation,appliedCommands;
         uint64_t commandCount=0,movingCommands=0,stopCommands=0;
         if(state.robot) {
-            robot=std::make_unique<RobotWorld>(config.task,config.initialY,config.initialYaw,config.corridorWidth);
+            robot=std::make_unique<RobotWorld>(config.task,config.initialY,config.initialYaw,config.corridorWidth,true);
             video=std::make_unique<RobotVideo>(config,*session,budget);
             worldLog.open(session->Directory()/"world.csv");worldLog.exceptions(std::ios::badbit|std::ios::failbit);
             worldLog.precision(12);
@@ -321,7 +334,7 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
             if(state.visual){
                 controller=std::make_unique<RemoteTaskController>(config.task,config.corridorWidth);
                 commandLog.open(session->Directory()/"commands.csv");commandLog.exceptions(std::ios::badbit|std::ios::failbit);commandLog.precision(12);
-                commandLog<<"sequence,generated_us,valid_until_us,source_frame_id,source_stream_id,source_capture_us,age_ms,state,reason,v_m_s,w_rad_s,distance_m,wall_margin_m,estimated_complete\n";
+                commandLog<<"sequence,generated_us,valid_until_us,source_frame_id,source_stream_id,source_capture_us,age_ms,state,reason,v_m_s,w_rad_s,distance_m,wall_margin_m,estimated_complete,uncertainty_propagated,position_allowance_now_m,yaw_allowance_now_rad,lateral_allowance_now_m,stopping_lateral_allowance_m\n";
                 captureEvaluation.open(session->Directory()/"capture_evaluation.csv");captureEvaluation.exceptions(std::ios::badbit|std::ios::failbit);captureEvaluation.precision(12);
                 captureEvaluation<<"frame_id,physics_tick,x_m,y_m,yaw_rad\n";
                 appliedCommands.open(session->Directory()/(state.commandUdp?"udp_applied_commands.csv":"local_applied_commands.csv"));appliedCommands.exceptions(std::ios::badbit|std::ios::failbit);appliedCommands.precision(12);
@@ -388,7 +401,8 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
                     if(commandLink)commandLink->Offer(state.command);
                     const auto& c=state.command;++commandCount;if(c.v>0||std::abs(c.w)>0)++movingCommands;else++stopCommands;
                     commandLog<<c.sequence<<','<<c.generatedUs<<','<<c.validUntilUs<<','<<c.sourceFrameId<<','<<c.sourceStreamId<<','<<c.sourceCaptureUs<<','<<c.ageMs<<','
-                        <<c.state<<','<<c.reason<<','<<c.v<<','<<c.w<<','<<c.distanceM<<','<<c.wallMarginM<<','<<c.estimatedComplete<<'\n';
+                        <<c.state<<','<<c.reason<<','<<c.v<<','<<c.w<<','<<c.distanceM<<','<<c.wallMarginM<<','<<c.estimatedComplete<<','<<c.uncertaintyPropagated
+                        <<','<<c.positionAllowanceM<<','<<c.yawAllowanceRad<<','<<c.lateralAllowanceM<<','<<c.stoppingLateralM<<'\n';
                 }
                 mark("command_pump");if(commandLink)commandLink->Pump();mark("physics");
                 for(uint32_t i=0;i<physical;++i) {
@@ -453,6 +467,9 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
                 if(worldLog.is_open())worldLog.close();if(commandLog.is_open())commandLog.close();
                 if(captureEvaluation.is_open())captureEvaluation.close();if(appliedCommands.is_open())appliedCommands.close();
                 scheduleTiming.close();
+                // Destroy every diagnostic producer before flushing external sinks.
+                stateFeedback.reset();commandLink.reset();video.reset();budget.reset();
+                diagnostics.Finish(session->Directory()/"diagnostic_journal.json");
                 if(navigation)session->Event("live_ui_paints","native research window paint count",liveUi?liveUi->Paints():state.paints);
                 session->Finish(state.commandUdp?"command_udp_completed":state.visual?"visual_control_completed":state.robot?"robot_video_completed":"foundation_completed",state.boundedLink?"capacity-limited UDP trial recorded; link verification and task outcome adjudicated separately":state.commandUdp?"reverse UDP trial recorded; task and G1 gate adjudicated by external auditor":state.visual?"image recognition/control local diagnostic completed; command UDP and G1-06 validation pending":state.robot?"scripted robot/video identity validation; autonomous task not run":"configured clock interval completed; task not run",physics.Count(),camera.Count(),control.Count());
                 state.completed=true; state.state=L"基盤確認 完了";
@@ -473,6 +490,8 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
             if(budget)budget->CloseAdmission();
             if(video)video->Finish();
             if(budget){commandLink->Finish();video->FinishFeedback(commandLink->FeedbackDelivered());if(stateFeedback)stateFeedback->Finish(commandLink->StateDelivered());budget->Finish();}
+            stateFeedback.reset();commandLink.reset();video.reset();budget.reset();
+            diagnostics.Finish(session->Directory()/"diagnostic_journal.json");
             session->Finish("interrupted",navigation&&navigation->returnToLegacy?"returned to normal view before interval completed":"window closed before interval completed",physics.Count(),camera.Count(),control.Count());
         }
         exitCode=state.completed?0:3;
@@ -490,6 +509,7 @@ bool RunResearchModeFromEnvironment(int& exitCode,ResearchUiNavigation* navigati
         return true;
     } catch(const std::exception& error) {
         if(window&&IsWindow(window)) DestroyWindow(window);
+        if(session){try{diagnostics.Finish(session->Directory()/"diagnostic_journal.json");}catch(...) {}}
         if(session) { try { session->Finish("invalid",error.what(),recordedPhysics,recordedCamera,recordedControl); } catch(...) {} }
         const std::string message=std::string("Reach-RT start/run failed: ")+error.what();
         OutputDebugStringA(message.c_str());

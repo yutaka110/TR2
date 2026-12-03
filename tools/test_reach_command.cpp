@@ -49,6 +49,10 @@ int main(int argc,char** argv){int checks=0;auto check=[&](bool b,const char* wh
         // Fault cannot change a valid stop into movement or renew a superseded command.
         c.sequence=5;c.generatedUs=1520000;c.validUntilUs=1620000;c.sourceCaptureUs=1510000;c.v=c.w=0;c.state="OBSERVE";c.reason="marker_missing";
         check(guard.Receive(EncodeCommand(session,c),1520010)=="accepted"&&guard.At(1520011).command.v==0,"fresh explicit stop accepted");
+        c.reason="pose_reacquiring";
+        {CommandSessionId decodedSession{};MotionCommand decoded;std::string reason;
+            const auto packet=EncodeCommand(session,c);
+            check(DecodeCommand(packet,decodedSession,decoded,reason)&&decoded.reason=="pose_reacquiring"&&decoded.v==0&&decoded.w==0,"reacquisition stop reason survives UDP wire encoding");}
         RobotWorld robot("T2");robot.Command(.3,.8);for(int i=0;i<100;++i)robot.Step(.01);
         c.sequence=1;c.generatedUs=2000000;c.validUntilUs=2100000;c.sourceCaptureUs=1990000;c.v=.3;c.w=.8;c.state="APPROACH";c.reason="image_feedback";
         CommandGuard brake(session,2000000);brake.Receive(EncodeCommand(session,c),2000000);

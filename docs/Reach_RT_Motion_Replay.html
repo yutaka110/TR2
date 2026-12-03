@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reach-RT | ロボット動作リプレイ</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #162c40;
+  --muted: #516779;
+  --line: #d9e3e9;
+  --accent: #007d76;
+  --accent-dark: #00675f;
+  --stop: #ac4a21;
+  --blue: #2459a0;
+  font-family: "Yu Gothic UI", Meiryo, system-ui, sans-serif;
+  color: var(--ink);
+  background: #edf2f4;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1550px; margin: 0 auto; padding: 24px clamp(14px, 3vw, 44px) 35px; }
+button, select, input { font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, select:focus-visible, input:focus-visible, a:focus-visible {
+  outline: 3px solid var(--blue); outline-offset: 3px;
+}
+button:disabled { cursor: default; opacity: .55; }
+a { color: #1b578a; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(1.55rem, 3vw, 2.45rem); line-height: 1.18; letter-spacing: -.025em; }
+h2 { font-size: 1.06rem; }
+h3 { font-size: .86rem; }
+.header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.header p { margin-top: 8px; color: var(--muted); font-size: .88rem; }
+.picker { display: grid; gap: 5px; font-size: .77rem; font-weight: 700; flex: 0 0 min(100%, 274px); }
+.picker select { padding: 9px 12px; color: var(--ink); background: #fff; border: 1px solid #afc1cc; border-radius: 7px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(300px, 1fr); align-items: start; gap: 14px; }
+.column { min-width: 0; display: grid; gap: 14px; align-content: start; }
+.panel { min-width: 0; background: white; border: 1px solid var(--line); border-radius: 10px; padding: 15px; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 10px; }
+.section-head small, .note, .key, .foot { color: var(--muted); font-size: .78rem; line-height: 1.55; }
+.status { padding: 3px 8px; border-radius: 4px; background: #e3f2ef; color: #075d56; font-weight: 700; font-size: .76rem; }
+.status[data-outcome="timeout"], .status[data-outcome="collision"], .status[data-outcome="out_of_bounds"] { background: #f8ebe1; color: #8e3817; }
+.map { position: relative; isolation: isolate; height: clamp(285px, 36vw, 475px); border-radius: 7px; background: #102738; overflow: hidden; }
+.map canvas, .map-pins, .lanes canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.map-pins { pointer-events: none; }
+.pin {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: auto; padding: 4px 7px;
+  white-space: nowrap; border: 1px solid #77929f; border-radius: 4px; background: #18394d;
+  color: #e8f7f8; font-size: .72rem; font-weight: 700;
+}
+.pin[data-kind="stop"] { border-color: #dc996a; color: #ffd3b0; }
+.pin[data-kind="resume"] { border-color: #6ee2ce; color: #aef6e8; }
+.pin[data-kind="timeout"] { border-color: #e5b658; color: #ffe1a6; }
+.pin[aria-pressed="true"] { background: #f0fffb; color: #123741; border-color: #f0fffb; z-index: 1; }
+.pin:focus-visible { outline-color: #f3c56b; z-index: 2; }
+.map-readout { margin-top: 10px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
+.map-readout output, .time, .codes, .measurements { font-variant-numeric: tabular-nums; }
+.map-readout output { font-size: .78rem; font-weight: 700; }
+.controls { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
+.primary { background: var(--accent-dark); color: white; border: 1px solid var(--accent-dark); border-radius: 6px; min-width: 76px; padding: 6px 10px; }
+.secondary { background: white; color: var(--ink); border: 1px solid #adbfca; border-radius: 6px; padding: 5px 9px; font-size: .77rem; }
+.time { color: var(--muted); min-width: 95px; text-align: right; font-size: .77rem; }
+.lanes { position: relative; min-width: 0; height: 73px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); }
+.timeline { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 9px; align-items: stretch; }
+.lane-labels { display: grid; grid-template-rows: repeat(3, 1fr); align-items: center; }
+.scrub { width: 100%; margin: 7px 0 0; accent-color: var(--accent-dark); }
+.ticks { display: flex; justify-content: space-between; color: var(--muted); font-size: .69rem; }
+.event-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.event-list button[aria-pressed="true"] { color: #075d56; background: #e7f5f1; border-color: #4b9287; }
+.event-list button[data-kind="stop"] { color: var(--stop); }
+.event-list button[data-kind="resume"] { color: var(--accent-dark); }
+.event-list button small { margin-left: 5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.video { width: 100%; aspect-ratio: 16 / 9; background: #102738; border-radius: 6px; overflow: hidden; }
+.video img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.video img[hidden] { display: none; }
+.snapshot-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 5px 8px; margin-top: 8px; }
+.frame-current { padding-top: 9px; margin-top: 9px; border-top: 1px solid var(--line); }
+.evidence-top { margin: 8px 0 12px; font-size: .82rem; line-height: 1.55; }
+.evidence-block + .evidence-block { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.evidence-block h3 { margin-bottom: 5px; }
+.fields { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; font-size: .77rem; line-height: 1.5; }
+.fields dt { color: var(--muted); }
+.fields dd { margin: 0; overflow-wrap: anywhere; }
+.codes { font-family: Consolas, "Yu Gothic UI", monospace; font-size: .73rem; color: var(--muted); }
+.stage-list, .context-list { margin: 7px 0 0; padding: 0; list-style: none; font-size: .77rem; }
+.stage-list li { display: grid; grid-template-columns: 65px minmax(0, 1fr); gap: 5px; padding: 3px 0; }
+.stage-list li span:last-child { overflow-wrap: anywhere; }
+.context-list { display: grid; gap: 5px; }
+.context-list button { text-align: left; width: 100%; }
+.context-list button[aria-pressed="true"] { background: #e7f5f1; border-color: #4b9287; }
+.context-list li.note { padding: 3px 0; }
+.measurements { margin-top: 10px; font-size: .76rem; color: var(--muted); }
+.foot { margin-top: 13px; display: flex; flex-wrap: wrap; gap: 5px 13px; }
+#data-warning { padding: 14px; background: #fff2d8; border: 1px solid #e2c48c; border-radius: 6px; font-size: .9rem; }
+@media (max-width: 850px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .map { height: clamp(280px, 58vw, 440px); }
+  .video { max-width: 540px; }
+}
+@media (max-width: 520px) {
+  .header { display: block; }
+  .picker { margin-top: 12px; }
+  .panel { padding: 11px; }
+  .time { min-width: 87px; }
+}
+</style>
+<script defer src="../artifacts/reach_motion_replay/data.js"></script>
+<script defer src="Reach_RT_Motion_Replay.js"></script>
+</head>
+<body>
+<main>
+  <header class="header">
+    <div>
+      <h1>Reach-RT ロボット動作リプレイ</h1>
+      <p id="trial-description">E034の保存済み検証ログ</p>
+    </div>
+    <label class="picker">試行<select id="trial"></select></label>
+  </header>
+  <p id="data-warning">再生データを準備するには、プロジェクト直下で <code>python tools/build_reach_motion_replay.py</code> を実行して再読み込みしてください。</p>
+  <noscript><p>リプレイの操作にはJavaScriptが必要です。</p></noscript>
+  <div id="replay" hidden>
+    <div class="workspace">
+      <div class="column">
+        <section class="panel">
+          <div class="section-head"><h2>鳥瞰図</h2><span class="status" id="outcome"></span></div>
+          <div class="map" id="map">
+            <canvas id="birdseye" role="img" aria-label="仮想ロボットの真値軌跡、現在位置、向き、目標範囲"></canvas>
+            <div class="map-pins" id="map-pins" aria-label="軌跡上のイベント"></div>
+          </div>
+          <div class="map-readout">
+            <p class="key">実線は再生済みの真値軌跡。破線は試行全体の軌跡。ラベルを選んで <a href="#evidence">判定の詳細</a> を確認できます。</p>
+            <output id="pose"></output>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="section-head"><h2>タイムライン</h2><small>試行の通信予算起点からの経過時間</small></div>
+          <div class="controls">
+            <button type="button" class="primary" id="play">再生</button>
+            <button type="button" class="secondary" id="rewind">先頭へ</button>
+            <output class="time" id="clock"></output>
+          </div>
+          <div class="timeline">
+            <div class="lane-labels key"><span>通信</span><span>映像</span><span>動作</span></div>
+            <div class="lanes"><canvas id="timeline" aria-hidden="true"></canvas></div>
+            <span></span><input type="range" id="scrub" min="0" step="1" class="scrub" aria-label="再生時刻">
+            <span></span><div class="ticks" id="ticks"></div>
+          </div>
+          <p class="key">通信は設定上のドロップ区間と再送要求。映像はIDR実復号と画像判定。動作は下のボタンから選べます。</p>
+          <div class="event-list" id="events" aria-label="動作イベント"></div>
+          <p class="measurements" id="measurements"></p>
+        </section>
+        <section class="panel">
+          <div class="section-head"><h2>選択時刻の直前の通信・映像ログ</h2><small>1.5秒間の代表イベントを最大6件表示</small></div>
+          <ul class="context-list" id="context"></ul>
+        </section>
+      </div>
+      <div class="column">
+        <section class="panel">
+          <div class="section-head"><h2>受信映像</h2><small>最終保存フレーム</small></div>
+          <div class="video"><img id="snapshot" hidden alt="試行終了時に保存された最後の実受信画像"></div>
+          <div class="snapshot-bar">
+            <p class="note" id="snapshot-note"></p>
+            <button class="secondary" type="button" id="jump-image">保存画像の時刻へ</button>
+          </div>
+          <p class="note frame-current" id="display-frame"></p>
+        </section>
+        <section class="panel" id="evidence">
+          <div class="section-head"><h2>判定の詳細</h2><small id="detail-time"></small></div>
+          <p class="evidence-top" id="detail-heading"></p>
+          <div class="evidence-block">
+            <h3 id="applied-title">ロボット側の適用指令</h3>
+            <dl class="fields" id="applied"></dl>
+          </div>
+          <div class="evidence-block">
+            <h3>制御器の生成指令</h3>
+            <dl class="fields" id="command"></dl>
+          </div>
+          <div class="evidence-block">
+            <h3 id="frame-title">指令の根拠画像</h3>
+            <dl class="fields" id="frame"></dl>
+            <ul class="stage-list" id="stages"></ul>
+            <button id="reset-frame" class="secondary" type="button" hidden>指令の根拠画像へ戻る</button>
+          </div>
+        </section>
+      </div>
+    </div>
+    <footer class="foot">
+      <a id="study-report">元の監査結果</a>
+      <a id="world-log">位置・速度CSV</a>
+      <a id="decode-log">復号イベントCSV</a>
+      <a id="command-log">生成指令CSV</a>
+      <a id="applied-log">適用指令CSV</a>
+    </footer>
+  </div>
+</main>
+</body>
+</html>

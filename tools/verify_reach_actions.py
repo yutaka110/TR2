@@ -12,6 +12,11 @@ from verify_reach_integration import integration_audit,direction
 
 
 def action_audit(session):
+    transition=read(session/'config.effective.json').get('sender_control',{}).get('idr_transition_guard',False)
+    changes={r['generation']:r for r in rows(session/'idr_transition.csv') if r['event']=='idr_encoded'} if transition else {}
+    conditional=read(session/'config.effective.json').get('sender_control',{}).get('conditional_transition',False)
+    admissions={r['generation']:r for r in rows(session/'transition_admission.csv')} if conditional else {}
+    committed=0
     candidates=rows(session/'action_candidates.csv');events=rows(session/'action_events.csv');wire=rows(session/'action_wire.csv')
     encoded={int(r['frame_id']):r for r in rows(session/'encoded.csv')}
     budget=rows(session/'ip_budget.csv');summary=read(session/'ip_budget_summary.json');origin=summary['origin_us']
@@ -76,7 +81,19 @@ def action_audit(session):
         require(r['status']!='send_error','wire send error')
         if r['status']!='sent':continue
         require(int(r['result'])==int(r['ip_bytes'])-28,'wire length mismatch')
-        require(r['generation']==r['active_generation'] and 0<=int(r['event_us'])-int(r['capture_us'])<200000,'stale generation/age sent')
+        require(0<=int(r['event_us'])-int(r['capture_us'])<200000,'expired age sent')
+        if transition:
+            require(int(r['committed_generation'])==committed,'transition commit provenance')
+        if r['generation']!=r['active_generation']:
+            require(transition and int(r['generation'])+1==int(r['active_generation']) and r['kind']!='retransmission','unauthorized stale generation')
+            change=changes[r['active_generation']]
+            if conditional:
+                a=admissions[r['active_generation']]
+                require(a['allowed']=='1' and r['frame_id'] in a['frames'].split(';'),'old generation outside admitted prefix')
+            require(int(change['event_us'])<=int(r['event_us'])<int(change['grace_until_us'])==int(r['transition_until_us']) and
+                    int(change['grace_until_us'])==int(change['event_us'])+40000 and committed<int(r['active_generation']), 'transition grace/commit violation')
+            require(encoded[int(change['idr_frame'])]['idr']=='1' and int(encoded[int(change['idr_frame'])]['encoder_output_us'])<=int(change['event_us']), 'unmaterialized transition IDR')
+        if transition and encoded[int(r['frame_id'])]['idr']=='1' and r['generation']==r['active_generation']:committed=int(r['generation'])
         c=selected[int(r['authorization_id'])]
         require(c['frame_id']==r['frame_id'] and c['generation']==r['generation'] and c['capture_us']==r['capture_us'] and int(c['event_us'])<=int(r['event_us']),'future or unrelated authorization')
         allowed=('REPAIR',) if r['kind']=='retransmission' else ('PROTECT',) if r['kind']=='fec' else ('FRESH','PROTECT')

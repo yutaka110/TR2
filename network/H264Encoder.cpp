@@ -1,3 +1,4 @@
+#include "DiagnosticJournal.h"
 #include "H264Encoder.h"
 #include <mfapi.h>
 #include <mferror.h>
@@ -49,15 +50,16 @@ double ElapsedMs(EncoderClock::time_point start) {
 }
 
 void LogLine(const std::string& message) {
-    OutputDebugStringA(message.c_str());
-    OutputDebugStringA("\n");
+    if(!net::DiagnosticsDeferred())OutputDebugStringA(message.c_str());
+    if(!net::DiagnosticsDeferred())OutputDebugStringA("\n");
 
     static std::mutex logMutex;
     std::lock_guard<std::mutex> lock(logMutex);
-    CreateDirectoryA("logs", nullptr);
-    std::ofstream file("logs\\h264_encoder.log", std::ios::out | std::ios::app);
+    static net::DiagnosticFile file;
+    if(!file.is_open())file.open("logs/h264_encoder.log", std::ios::out | std::ios::app);
     if (file.is_open()) {
         file << message << '\n';
+        file.flush(); // Immediate in legacy mode; memory-only in a research scope.
     }
 }
 
